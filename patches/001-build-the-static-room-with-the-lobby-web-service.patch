@@ -33,7 +33,7 @@ against the binary.
  2 files changed, 4 insertions(+), 5 deletions(-)
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index b3a875aa4685281c43809c3e5eca41af2f5bf6b4..0093a9d441f3b0424d1b32ae9f3bd261829444b4 100644
+index aed6ad8e719221ac12f6c807d9447c67588ef534..ad3d270fcb0ae590d89e3ea6df3714934dd1f5a2 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -66,7 +66,6 @@ if (YUZU_STATIC_ROOM)
@@ -45,10 +45,10 @@ index b3a875aa4685281c43809c3e5eca41af2f5bf6b4..0093a9d441f3b0424d1b32ae9f3bd261
  
      # allow static libs for boost though
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 305c7449d7a37ececdf82e86658d5e83ddd7b367..936199e3fabc32f4502a4f68f825c77386d000a7 100644
+index f74adbeb0bcc38a36d66efa393ba60db7bb6aaae..434f663008633bf39ecd0115722197966cbd552e 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -311,6 +311,10 @@ if (YUZU_ROOM_STANDALONE)
+@@ -312,6 +312,10 @@ if (YUZU_ROOM_STANDALONE)
      set_target_properties(yuzu-room PROPERTIES OUTPUT_NAME "eden-room")
  endif()
  
@@ -59,7 +59,7 @@ index 305c7449d7a37ececdf82e86658d5e83ddd7b367..936199e3fabc32f4502a4f68f825c773
  if (YUZU_STATIC_ROOM)
      return()
  endif()
-@@ -337,10 +341,6 @@ if (ENABLE_QT)
+@@ -338,10 +342,6 @@ if (ENABLE_QT)
      add_subdirectory(yuzu)
  endif()
  

@@ -14,6 +14,7 @@ lets 002 apply with a clean 3-way merge.
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/src/dedicated_room/yuzu_room.cpp b/src/dedicated_room/yuzu_room.cpp
+index b78ce553365b003f4e7a3f735dad4160abec4adc..2008ebe572f3bbdc974ad6fb6b897b7ca75c1ebb 100644
 --- a/src/dedicated_room/yuzu_room.cpp
 +++ b/src/dedicated_room/yuzu_room.cpp
 @@ -314,7 +314,7 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {

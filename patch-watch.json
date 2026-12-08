@@ -72,14 +72,15 @@
       "id": "003-fix-and-harden-the-public-lobby-announce",
       "purpose": "Error results carry the bare HTTP status so 404 re-registers, registration replies are validated, the announce thread catches exceptions, the lobby DELETE runs on its own thread with copies and a bounded wait, and its empty 2xx answer (no content type, no body) is a success (upstream 5274828c9 now sends players in the lobby's format, uses each request's own HTTP method and dropped JWT)",
       "disposition": "retain",
-      "reviewed_against": "0bba07404035b289866ffa6ea8ca4c754b4a1dd0",
+      "reviewed_against": "34de325f733e0edd07dacbd3feb82328d99573de",
       "watch_paths": [
         "src/common/announce_multiplayer_room.h",
         "src/web_service/announce_room_json.cpp",
-        "src/web_service/announce_room_json.h",
+        "src/web_service/announce_room_json.ixx",
         "src/network/announce_multiplayer_session.cpp",
         "src/web_service/web_backend.cpp",
-        "src/web_service/web_backend.h",
+        "src/web_service/web_backend.ixx",
+        "src/web_service/module.ixx",
         "cpmfile.json"
       ],
       "busy_paths": [
