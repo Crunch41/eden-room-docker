@@ -116,16 +116,15 @@ jobs:
           # Upstream builds with C++20 modules and refuses Clang older than 19 or GCC
           # older than 16; Ubuntu 24.04's defaults are Clang 18 and GCC 13. Since common
           # became a module, Clang 20 fails in libstdc++'s <utility> (upstream's docs
-          # call it broken) and Clang 19 fails on SSE intrinsics in Boost.Unordered,
-          # so use Clang 21 from noble-updates.
+          # call it broken), so use 19 (scripts/build-room.sh works around its bug).
           sudo apt-get install -y -q --no-install-recommends ninja-build ccache \
-            clang-21 clang-tools-21 libssl-dev libenet7
+            clang-19 clang-tools-19 libssl-dev libenet7
           pipx install "cmake==$CMAKE_VERSION.*"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          # CMake finds clang-scan-deps (module scanning, from clang-tools-21) next to
-          # the compiler, so use LLVM 21's own bin directory.
-          echo "CC=/usr/lib/llvm-21/bin/clang" >> "$GITHUB_ENV"
-          echo "CXX=/usr/lib/llvm-21/bin/clang++" >> "$GITHUB_ENV"
+          # CMake finds clang-scan-deps (module scanning, from clang-tools-19) next to
+          # the compiler, so use LLVM 19's own bin directory.
+          echo "CC=/usr/lib/llvm-19/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=/usr/lib/llvm-19/bin/clang++" >> "$GITHUB_ENV"
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.upstream.outputs.build == 'true'
