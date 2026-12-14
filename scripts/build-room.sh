@@ -30,12 +30,7 @@ grep -qx GIT-COMMIT "$exclude" 2>/dev/null || printf 'GIT-COMMIT
 GIT-REFSPEC
 ' >> "$exclude"
 
-# BOOST_UNORDERED_DISABLE_SSE2: Boost.Unordered's SSE2 path calls the compiler's
-# intrinsics, which Clang 19 can't find once the containers are used from inside a
-# C++20 module ("no matching function for call to '_mm_cmpeq_epi8'"); the portable
-# path does the same job. Set for every file so all modules agree.
 cmake -S "$src" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CXX_FLAGS="${CXXFLAGS:-} -DBOOST_UNORDERED_DISABLE_SSE2" \
   -DYUZU_STATIC_ROOM=ON -DENABLE_WEB_SERVICE=ON \
   -DCPMUTIL_FORCE_BUNDLED=ON "${launcher[@]}"
 cmake --build "$build" --target yuzu_room_standalone

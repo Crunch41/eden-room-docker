@@ -112,19 +112,25 @@ jobs:
         env:
           CMAKE_VERSION: ${{ steps.toolchain.outputs.cmake }}
         run: |
-          sudo apt-get update -q
           # Upstream builds with C++20 modules and refuses Clang older than 19 or GCC
           # older than 16; Ubuntu 24.04's defaults are Clang 18 and GCC 13. Since common
           # became a module, Clang 20 fails in libstdc++'s <utility> (upstream's docs
-          # call it broken), so use 19 (scripts/build-room.sh works around its bug).
+          # call it broken) and Clang 19 can't find Boost.Unordered's helpers from inside
+          # modules, so use Clang 21 from LLVM's own apt repository (not in 24.04).
+          llvm_key=/etc/apt/keyrings/apt.llvm.org.asc
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee "$llvm_key" > /dev/null
+          gpg --show-keys --with-colons "$llvm_key" | grep -qx 'fpr:::::::::6084F3CF814B57C1CF12EFD515CF4D18AF4F7421:'
+          echo "deb [signed-by=$llvm_key] https://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-21.list > /dev/null
+          sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends ninja-build ccache \
-            clang-19 clang-tools-19 libssl-dev libenet7
+            clang-21 clang-tools-21 libssl-dev libenet7
           pipx install "cmake==$CMAKE_VERSION.*"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          # CMake finds clang-scan-deps (module scanning, from clang-tools-19) next to
-          # the compiler, so use LLVM 19's own bin directory.
-          echo "CC=/usr/lib/llvm-19/bin/clang" >> "$GITHUB_ENV"
-          echo "CXX=/usr/lib/llvm-19/bin/clang++" >> "$GITHUB_ENV"
+          # CMake finds clang-scan-deps (module scanning, from clang-tools-21) next to
+          # the compiler, so use LLVM 21's own bin directory.
+          echo "CC=/usr/lib/llvm-21/bin/clang" >> "$GITHUB_ENV"
+          echo "CXX=/usr/lib/llvm-21/bin/clang++" >> "$GITHUB_ENV"
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: steps.upstream.outputs.build == 'true'
