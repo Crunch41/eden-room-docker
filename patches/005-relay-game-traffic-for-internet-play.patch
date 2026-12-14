@@ -102,10 +102,10 @@ that an LDN packet to an unassigned address reaches the other member.
  1 file changed, 132 insertions(+), 22 deletions(-)
 
 diff --git a/src/network/room.cpp b/src/network/room.cpp
-index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2ec04c7cea 100644
+index 67646720a53895365025ab6f335ab03ac99c7327..af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0 100644
 --- a/src/network/room.cpp
 +++ b/src/network/room.cpp
-@@ -58,6 +58,40 @@ bool IsLocalAddress(const ENetAddress& address) {
+@@ -59,6 +59,40 @@ bool IsLocalAddress(const ENetAddress& address) {
      return ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) ||
             (ip[0] == 192 && ip[1] == 168) || ip[0] == 127;
  }
@@ -146,7 +146,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
  } // namespace
  
  class Room::RoomImpl {
-@@ -93,6 +127,16 @@ public:
+@@ -94,6 +128,16 @@ public:
          u64{EnvNumber("EDEN_ROOM_RELAY_BUDGET_KBPS", 0, 0, 1000000)} * 1024;
      /// A moderator besides the lobby account (EDEN_ROOM_MOD_USERNAME); empty means none.
      const std::string mod_username = EnvString("EDEN_ROOM_MOD_USERNAME");
@@ -163,7 +163,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
  
      struct RelayBudget {
          std::chrono::steady_clock::time_point window_start{};
-@@ -293,6 +337,18 @@ public:
+@@ -294,6 +338,18 @@ public:
       * @return false (after logging why) when the packet must be dropped
       */
      bool AcceptRelayPacket(const ENetEvent* event, std::size_t header_size, const char* kind);
@@ -182,7 +182,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
  };
  
  // RoomImpl
-@@ -301,7 +357,7 @@ void Room::RoomImpl::StartLoop() {
+@@ -302,7 +358,7 @@ void Room::RoomImpl::StartLoop() {
          while (state != State::Closed) {
              try {
              ENetEvent event;
@@ -191,7 +191,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
                  switch (event.type) {
                  case ENET_EVENT_TYPE_RECEIVE:
                      if (event.packet->dataLength == 0) {
-@@ -360,6 +416,20 @@ void Room::RoomImpl::StartLoop() {
+@@ -361,6 +417,20 @@ void Room::RoomImpl::StartLoop() {
                  case ENET_EVENT_TYPE_CONNECT:
                      break;
                  }
@@ -212,7 +212,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
              }
              } catch (const std::exception& e) {
                  LOG_ERROR(Network, "Room loop error: {}", e.what());
-@@ -661,7 +731,7 @@ void Room::RoomImpl::HandleModGetBanListPacket(const ENetEvent* event) {
+@@ -662,7 +732,7 @@ void Room::RoomImpl::HandleModGetBanListPacket(const ENetEvent* event) {
  bool Room::RoomImpl::IsValidNickname(const std::string& nickname) const {
      // A nickname is valid if it matches the regex and is not already taken by anybody else in the
      // room.
@@ -221,7 +221,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
      if (!std::regex_match(nickname, nickname_regex))
          return false;
  
-@@ -764,6 +834,7 @@ void Room::RoomImpl::SendJoinSuccess(ENetPeer* client, IPv4Address fake_ip) {
+@@ -765,6 +835,7 @@ void Room::RoomImpl::SendJoinSuccess(ENetPeer* client, IPv4Address fake_ip) {
      ENetPacket* enet_packet =
          enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
      enet_peer_send(client, 0, enet_packet);
@@ -229,7 +229,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
      enet_host_flush(server);
  }
  
-@@ -774,9 +845,21 @@ void Room::RoomImpl::SendJoinSuccessAsMod(ENetPeer* client, IPv4Address fake_ip)
+@@ -775,9 +846,21 @@ void Room::RoomImpl::SendJoinSuccessAsMod(ENetPeer* client, IPv4Address fake_ip)
      ENetPacket* enet_packet =
          enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
      enet_peer_send(client, 0, enet_packet);
@@ -251,7 +251,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
  void Room::RoomImpl::SendUserKicked(ENetPeer* client) {
      Packet packet;
      packet.Write(static_cast<u8>(IdHostKicked));
-@@ -856,12 +939,14 @@ void Room::RoomImpl::SendStatusMessage(StatusMessageTypes type, const std::strin
+@@ -857,12 +940,14 @@ void Room::RoomImpl::SendStatusMessage(StatusMessageTypes type, const std::strin
      packet.Write(static_cast<u8>(type));
      packet.Write(nickname);
      packet.Write(username);
@@ -272,7 +272,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
          }
      }
      enet_host_flush(server);
-@@ -898,9 +983,9 @@ void Room::RoomImpl::BroadcastRoomInformation() {
+@@ -899,9 +984,9 @@ void Room::RoomImpl::BroadcastRoomInformation() {
      packet.Write(room_information.preferred_game.name);
      packet.Write(room_information.host_username);
  
@@ -283,7 +283,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
          for (const auto& member : members) {
              packet.Write(member.nickname);
              packet.Write(member.fake_ip);
-@@ -962,6 +1047,17 @@ bool Room::RoomImpl::AcceptRelayPacket(const ENetEvent* event, std::size_t heade
+@@ -963,6 +1048,17 @@ bool Room::RoomImpl::AcceptRelayPacket(const ENetEvent* event, std::size_t heade
      return true;
  }
  
@@ -301,7 +301,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
  void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
      // Message type; domain, IP and port of both ends; protocol; broadcast flag.
      constexpr std::size_t HeaderSize = sizeof(u8) +
-@@ -984,19 +1080,25 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
+@@ -985,19 +1081,25 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
      in_packet.Read(remote_ip);          // IP
      in_packet.IgnoreBytes(sizeof(u16)); // Port
  
@@ -331,7 +331,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
          bool sent_packet = false;
          for (const auto& member : members) {
              if (member.peer != event->peer) {
-@@ -1009,7 +1111,7 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
+@@ -1010,7 +1112,7 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
              enet_packet_destroy(enet_packet);
          }
      } else { // Send the data only to the destination client
@@ -340,7 +340,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
          auto member = std::find_if(members.begin(), members.end(),
                                     [destination_address](const Member& member_entry) -> bool {
                                         return member_entry.fake_ip == destination_address;
-@@ -1017,12 +1119,14 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
+@@ -1018,12 +1120,14 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
          if (member != members.end()) {
              enet_peer_send(member->peer, 0, enet_packet);
          } else {
@@ -358,7 +358,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
          }
      }
      enet_host_flush(server);
-@@ -1050,6 +1154,10 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
+@@ -1051,6 +1155,10 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
      bool broadcast;
      in_packet.Read(broadcast); // Broadcast
  
@@ -369,7 +369,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
      Packet out_packet;
      out_packet.Append(event->packet->data, event->packet->dataLength);
      ENetPacket* enet_packet = enet_packet_create(out_packet.GetData(), out_packet.GetDataSize(),
-@@ -1057,7 +1165,7 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
+@@ -1058,7 +1166,7 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
  
      const auto& destination_address = remote_ip;
      if (broadcast) { // Send the data to everyone except the sender
@@ -378,7 +378,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
          bool sent_packet = false;
          for (const auto& member : members) {
              if (member.peer != event->peer) {
-@@ -1070,7 +1178,7 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
+@@ -1071,7 +1179,7 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
              enet_packet_destroy(enet_packet);
          }
      } else {
@@ -387,7 +387,7 @@ index 576b057b1d17bb1316180b60430348164ab5ee1f..d82c006520313e03de104facd10efd2e
          auto member = std::find_if(members.begin(), members.end(),
                                     [destination_address](const Member& member_entry) -> bool {
                                         return member_entry.fake_ip == destination_address;
-@@ -1078,12 +1186,14 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
+@@ -1079,12 +1187,14 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
          if (member != members.end()) {
              enet_peer_send(member->peer, 0, enet_packet);
          } else {

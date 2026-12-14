@@ -57,31 +57,32 @@ type and no body, and paths and methods the real lobby does not serve
 with 404.
 ---
  src/network/announce_multiplayer_session.cpp |  8 +++
- src/web_service/announce_room_json.cpp       | 57 ++++++++++++++++----
+ src/web_service/announce_room_json.cpp       | 55 ++++++++++++++++----
  src/web_service/announce_room_json.ixx       | 10 +++-
  src/web_service/web_backend.cpp              | 21 +++++++-
  src/web_service/web_backend.ixx              |  8 +++
- 5 files changed, 89 insertions(+), 15 deletions(-)
+ 5 files changed, 87 insertions(+), 15 deletions(-)
 
 diff --git a/src/network/announce_multiplayer_session.cpp b/src/network/announce_multiplayer_session.cpp
-index 95ca67278dc9b5eade63e6b750795ff85cb41244..e0e954081a71c34795fd4510f2eb2d2c9751eca5 100644
+index 927553544866e6038ec6370273d5200f4d50bb27..22e7d21d90fd1ccf0b0c6517b1a26958e0682440 100644
 --- a/src/network/announce_multiplayer_session.cpp
 +++ b/src/network/announce_multiplayer_session.cpp
-@@ -5,11 +5,13 @@
- // SPDX-License-Identifier: GPL-2.0-or-later
- 
+@@ -7,12 +7,14 @@
+ #include <thread>
+ #include <string>
  #include <chrono>
 +#include <exception>
  #include <future>
  #include <utility>
  #include <vector>
+ 
  #include "announce_multiplayer_session.h"
- #include "common/announce_multiplayer_room.h"
+ #include "network/announce_multiplayer_room.h"
 +#include "common/logging.h"
  #include "common/assert.h"
  #include "network/network.h"
  
-@@ -45,6 +47,7 @@ void AnnounceMultiplayerSession::Start() {
+@@ -48,6 +50,7 @@ void AnnounceMultiplayerSession::Start() {
          Stop();
      }
      announce_multiplayer_thread.emplace([&](std::stop_token stoken) {
@@ -89,7 +90,7 @@ index 95ca67278dc9b5eade63e6b750795ff85cb41244..e0e954081a71c34795fd4510f2eb2d2c
          // Invokes all current bound error callbacks.
          const auto ErrorCallback = [this](WebService::WebResult result) {
              std::lock_guard lock(callback_mutex);
-@@ -87,6 +90,11 @@ void AnnounceMultiplayerSession::Start() {
+@@ -90,6 +93,11 @@ void AnnounceMultiplayerSession::Start() {
                  }
              }
          }
@@ -102,23 +103,23 @@ index 95ca67278dc9b5eade63e6b750795ff85cb41244..e0e954081a71c34795fd4510f2eb2d2c
  }
  
 diff --git a/src/web_service/announce_room_json.cpp b/src/web_service/announce_room_json.cpp
-index e80048b1b5cb479de80a989205a2c807828e0ff9..94399dac14111490ee1d6b5ec9694a14bd35e3f7 100644
+index 2c0ea97c79a1973c28d5180573e2e3f1b15c2ca9..b581d1dc7c8a6ebccf12633ce370f895aab1be2f 100644
 --- a/src/web_service/announce_room_json.cpp
 +++ b/src/web_service/announce_room_json.cpp
-@@ -6,7 +6,12 @@
- 
+@@ -7,9 +7,12 @@
  module;
  
+ #include <algorithm>
 +#include <chrono>
-+#include <format>
+ #include <format>
 +#include <future>
-+#include <memory>
+ #include <memory>
  #include <stop_token>
 +#include <thread>
  
- #include "common/logging.h"
- #include "common/settings.h"
-@@ -109,11 +114,28 @@ WebService::WebResult RoomJson::Register() {
+ #include "network/announce_multiplayer_room.h"
+ 
+@@ -113,11 +116,28 @@ WebService::WebResult RoomJson::Register() {
      if (result.result_code != WebService::WebResult::Code::Success) {
          return result;
      }
@@ -152,7 +153,7 @@ index e80048b1b5cb479de80a989205a2c807828e0ff9..94399dac14111490ee1d6b5ec9694a14
      return WebService::WebResult{WebService::WebResult::Code::Success, "", room.verify_uid};
  }
  
-@@ -133,12 +155,25 @@ void RoomJson::Delete() {
+@@ -137,12 +157,25 @@ void RoomJson::Delete() {
      if (room_id.empty()) {
          LOG_ERROR(WebService, "Room must be registered to be deleted");
      } else {
@@ -185,7 +186,7 @@ index e80048b1b5cb479de80a989205a2c807828e0ff9..94399dac14111490ee1d6b5ec9694a14
  }
  
 diff --git a/src/web_service/announce_room_json.ixx b/src/web_service/announce_room_json.ixx
-index 1dccacc0b5645ca327727d2f4ae4fa1e8df8515b..0c74fca682c273313c0ab53d9211e7a006dd8d90 100644
+index 88bcdbb31143d3d37645377fb01d920ace2ef7c1..13ebf796dc899506677eee3c925f940d29b105c9 100644
 --- a/src/web_service/announce_room_json.ixx
 +++ b/src/web_service/announce_room_json.ixx
 @@ -6,6 +6,8 @@
@@ -225,7 +226,7 @@ index 1dccacc0b5645ca327727d2f4ae4fa1e8df8515b..0c74fca682c273313c0ab53d9211e7a0
  
  /// Creates a RoomJson backend using the credentials in the current settings
 diff --git a/src/web_service/web_backend.cpp b/src/web_service/web_backend.cpp
-index 1e929c2ae26d30bc05e963b68ddeb915a2a51065..e5e2b3571e780d16d9061c8c5e1c7ad0aae380b2 100644
+index 89411c8a95adbb50cb7d1ded274665fb20469488..632732b9177b52002e45c648c8322e59938f7ce4 100644
 --- a/src/web_service/web_backend.cpp
 +++ b/src/web_service/web_backend.cpp
 @@ -51,7 +51,7 @@ struct Client::Impl {
@@ -282,7 +283,7 @@ index 1e929c2ae26d30bc05e963b68ddeb915a2a51065..e5e2b3571e780d16d9061c8c5e1c7ad0
      return impl->GenericRequest("POST", path, data, "application/json");
  }
 diff --git a/src/web_service/web_backend.ixx b/src/web_service/web_backend.ixx
-index e72d5fdfa93162e35e9fef6850f612bc884de966..26db20e6cce5ae2797b4ce7812a5ca852a0e56ac 100644
+index 67e566dd1f84e838c8b15217c4ae57ac08ca9a05..2f99e8aa63bb14ed02f7d75b0b9bb9f96efddf12 100644
 --- a/src/web_service/web_backend.ixx
 +++ b/src/web_service/web_backend.ixx
 @@ -6,6 +6,7 @@

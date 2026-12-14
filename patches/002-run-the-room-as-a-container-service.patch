@@ -60,10 +60,10 @@ that one line.
  2 files changed, 69 insertions(+), 51 deletions(-)
 
 diff --git a/src/common/logging.cpp b/src/common/logging.cpp
-index 768dc2359152972d64bc0c5b717ba71c5fa99ffc..6fa5d3dd36d43e7c46dd22c5109eefa9d70996f3 100644
+index b070a5522a319b41e22df75fd293bdc14dd40f02..aa256889e8b9a7aa9fb8e94867c81cba18ebdfab 100644
 --- a/src/common/logging.cpp
 +++ b/src/common/logging.cpp
-@@ -9,8 +9,10 @@
+@@ -11,8 +11,10 @@ module;
  #include <climits>
  #include <cstdio>
  #include <cstdlib>
@@ -73,9 +73,9 @@ index 768dc2359152972d64bc0c5b717ba71c5fa99ffc..6fa5d3dd36d43e7c46dd22c5109eefa9
  #include <regex>
 +#include <string_view>
  #include <thread>
- 
- #if defined(__ANDROID__)
-@@ -88,15 +90,25 @@ const char* GetLevelName(Level log_level) {
+ #include <span>
+ #include <filesystem>
+@@ -94,15 +96,25 @@ const char* GetLevelName(Level log_level) {
  // Some IDEs prefer <file>:<line> instead, so let's just do that :)
  std::string FormatLogMessage(const Entry& entry) noexcept {
      if (!entry.filename) return "";
@@ -108,7 +108,7 @@ index 768dc2359152972d64bc0c5b717ba71c5fa99ffc..6fa5d3dd36d43e7c46dd22c5109eefa9
  }
  
  template <typename It>
-@@ -171,7 +183,8 @@ struct DirectFormatArgs {
+@@ -177,7 +189,8 @@ struct DirectFormatArgs {
      uint32_t time_seconds;
      uint32_t time_fractional;
  };
@@ -118,7 +118,7 @@ index 768dc2359152972d64bc0c5b717ba71c5fa99ffc..6fa5d3dd36d43e7c46dd22c5109eefa9
      return {
          .class_name = GetLogClassName(entry.log_class),
          .level_name = GetLevelName(entry.log_level),
-@@ -204,10 +217,8 @@ struct ColorConsoleBackend final : public Backend {
+@@ -210,10 +223,8 @@ struct ColorConsoleBackend final : public Backend {
                  return FOREGROUND_INTENSITY; // Grey
              }());
              SetConsoleTextAttribute(console_handle, color);
@@ -131,7 +131,7 @@ index 768dc2359152972d64bc0c5b717ba71c5fa99ffc..6fa5d3dd36d43e7c46dd22c5109eefa9
          }
      }
      void Flush() noexcept override {}
-@@ -219,31 +230,11 @@ struct ColorConsoleBackend final : public Backend {
+@@ -225,31 +236,11 @@ struct ColorConsoleBackend final : public Backend {
      ~ColorConsoleBackend() noexcept override {}
      void Write(const Entry& entry) noexcept override {
          if (enabled) {
@@ -166,7 +166,7 @@ index 768dc2359152972d64bc0c5b717ba71c5fa99ffc..6fa5d3dd36d43e7c46dd22c5109eefa9
      std::atomic_bool enabled = false;
  #endif
  };
-@@ -347,6 +338,11 @@ struct LogcatBackend : public Backend {
+@@ -353,6 +344,11 @@ struct LogcatBackend : public Backend {
  };
  #endif
  
@@ -178,7 +178,7 @@ index 768dc2359152972d64bc0c5b717ba71c5fa99ffc..6fa5d3dd36d43e7c46dd22c5109eefa9
  /// @brief Static state as a singleton.
  struct Impl {
      // Well, I mean it's the default constructor!
-@@ -354,6 +350,17 @@ struct Impl {
+@@ -360,6 +356,17 @@ struct Impl {
  
      template<typename F>
      void ForEachBackend(F&& lambda) noexcept {
@@ -196,7 +196,7 @@ index 768dc2359152972d64bc0c5b717ba71c5fa99ffc..6fa5d3dd36d43e7c46dd22c5109eefa9
          lambda(static_cast<Backend&>(color_console_backend));
  #ifndef __OPENORBIS__
          if (file_backend)
-@@ -367,6 +374,7 @@ struct Impl {
+@@ -373,6 +380,7 @@ struct Impl {
  #endif
      }
  
@@ -205,7 +205,7 @@ index 768dc2359152972d64bc0c5b717ba71c5fa99ffc..6fa5d3dd36d43e7c46dd22c5109eefa9
      ColorConsoleBackend color_console_backend{};
  #ifndef __OPENORBIS__
 diff --git a/src/dedicated_room/yuzu_room.cpp b/src/dedicated_room/yuzu_room.cpp
-index 854ccb50f9cee63a7c813542c0368b5984a47602..b78ce553365b003f4e7a3f735dad4160abec4adc 100644
+index 75884e9b2e5fe938ab4258241ed6be2a9ce38619..361264775e6a5e32f8dd37809069d48e181705a2 100644
 --- a/src/dedicated_room/yuzu_room.cpp
 +++ b/src/dedicated_room/yuzu_room.cpp
 @@ -7,7 +7,9 @@
@@ -218,7 +218,7 @@ index 854ccb50f9cee63a7c813542c0368b5984a47602..b78ce553365b003f4e7a3f735dad4160
  #include <fstream>
  #include <iostream>
  #include <memory>
-@@ -70,14 +72,23 @@ static void PrintHelp(const char* argv0) {
+@@ -69,14 +71,23 @@ static void PrintHelp(const char* argv0) {
  }
  
  static void PrintVersion() {
@@ -245,7 +245,7 @@ index 854ccb50f9cee63a7c813542c0368b5984a47602..b78ce553365b003f4e7a3f735dad4160
  static Network::Room::BanList LoadBanList(const std::string& path) {
      std::ifstream file;
      Common::FS::OpenFileStream(file, path, std::ios_base::in);
-@@ -170,7 +181,7 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
+@@ -169,7 +180,7 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
          {"password", required_argument, 0, 'w'},
          {"preferred-game", required_argument, 0, 'g'},
          {"preferred-game-id", required_argument, 0, 'i'},
@@ -254,7 +254,7 @@ index 854ccb50f9cee63a7c813542c0368b5984a47602..b78ce553365b003f4e7a3f735dad4160
          {"web-api-url", required_argument, 0, 'a'},
          {"ban-list-file", required_argument, 0, 'b'},
          {"log-file", required_argument, 0, 'l'},
-@@ -185,6 +196,9 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
+@@ -184,6 +195,9 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
      Common::Log::SetColorConsoleBackendEnabled(true);
      Common::Log::Start();
  
@@ -264,7 +264,7 @@ index 854ccb50f9cee63a7c813542c0368b5984a47602..b78ce553365b003f4e7a3f735dad4160
      while (optind < argc) {
          int arg = getopt_long(argc, argv, "n:d:s:p:m:w:g:u:t:a:i:l:hv", long_options, &option_index);
          if (arg != -1) {
-@@ -310,22 +324,18 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
+@@ -309,22 +323,18 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
          if (announce) {
              announce_session->Start();
          }
