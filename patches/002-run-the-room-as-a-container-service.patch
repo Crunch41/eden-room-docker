@@ -56,8 +56,8 @@ can't be written must still stop cleanly. --version must print exactly
 that one line.
 ---
  src/common/logging.cpp           | 80 ++++++++++++++++++--------------
- src/dedicated_room/yuzu_room.cpp | 40 ++++++++++------
- 2 files changed, 69 insertions(+), 51 deletions(-)
+ src/dedicated_room/yuzu_room.cpp | 41 ++++++++++------
+ 2 files changed, 70 insertions(+), 51 deletions(-)
 
 diff --git a/src/common/logging.cpp b/src/common/logging.cpp
 index b070a5522a319b41e22df75fd293bdc14dd40f02..aa256889e8b9a7aa9fb8e94867c81cba18ebdfab 100644
@@ -205,20 +205,21 @@ index b070a5522a319b41e22df75fd293bdc14dd40f02..aa256889e8b9a7aa9fb8e94867c81cba
      ColorConsoleBackend color_console_backend{};
  #ifndef __OPENORBIS__
 diff --git a/src/dedicated_room/yuzu_room.cpp b/src/dedicated_room/yuzu_room.cpp
-index 75884e9b2e5fe938ab4258241ed6be2a9ce38619..361264775e6a5e32f8dd37809069d48e181705a2 100644
+index 75884e9b2e5fe938ab4258241ed6be2a9ce38619..71da05e0e3e94db87a62605513531c94f77dde7b 100644
 --- a/src/dedicated_room/yuzu_room.cpp
 +++ b/src/dedicated_room/yuzu_room.cpp
-@@ -7,7 +7,9 @@
+@@ -7,7 +7,10 @@
  // SPDX-FileCopyrightText: Copyright yuzu/Citra Emulator Project
  // SPDX-License-Identifier: GPL-3.0-or-later
  
 +#include <atomic>
  #include <chrono>
 +#include <csignal>
++#include <cstring>
  #include <fstream>
  #include <iostream>
  #include <memory>
-@@ -69,14 +71,23 @@ static void PrintHelp(const char* argv0) {
+@@ -69,14 +72,23 @@ static void PrintHelp(const char* argv0) {
  }
  
  static void PrintVersion() {
@@ -245,7 +246,7 @@ index 75884e9b2e5fe938ab4258241ed6be2a9ce38619..361264775e6a5e32f8dd37809069d48e
  static Network::Room::BanList LoadBanList(const std::string& path) {
      std::ifstream file;
      Common::FS::OpenFileStream(file, path, std::ios_base::in);
-@@ -169,7 +180,7 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
+@@ -169,7 +181,7 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
          {"password", required_argument, 0, 'w'},
          {"preferred-game", required_argument, 0, 'g'},
          {"preferred-game-id", required_argument, 0, 'i'},
@@ -254,7 +255,7 @@ index 75884e9b2e5fe938ab4258241ed6be2a9ce38619..361264775e6a5e32f8dd37809069d48e
          {"web-api-url", required_argument, 0, 'a'},
          {"ban-list-file", required_argument, 0, 'b'},
          {"log-file", required_argument, 0, 'l'},
-@@ -184,6 +195,9 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
+@@ -184,6 +196,9 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
      Common::Log::SetColorConsoleBackendEnabled(true);
      Common::Log::Start();
  
@@ -264,7 +265,7 @@ index 75884e9b2e5fe938ab4258241ed6be2a9ce38619..361264775e6a5e32f8dd37809069d48e
      while (optind < argc) {
          int arg = getopt_long(argc, argv, "n:d:s:p:m:w:g:u:t:a:i:l:hv", long_options, &option_index);
          if (arg != -1) {
-@@ -309,22 +323,18 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
+@@ -309,22 +324,18 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
          if (announce) {
              announce_session->Start();
          }
