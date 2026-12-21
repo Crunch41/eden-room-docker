@@ -4,10 +4,10 @@
 #   scripts/build-room.sh <eden-source-dir> <output-dir>
 #
 # YUZU_STATIC_ROOM configures only the room and the libraries it links (patch 001
-# keeps the lobby web service in it). Every dependency is the version upstream
-# pins in cpmfile.json, except OpenSSL, which comes from the system (Debian/Ubuntu:
-# libssl-dev). Boost is bundled: upstream needs 1.87 or newer, newer than Ubuntu
-# 24.04's. Needs CMake (upstream's minimum or newer), Ninja, patch and a compiler with
+# keeps the lobby web service in it). Every dependency, OpenSSL and Boost included,
+# is the version upstream pins in cpmfile.json, built from source: upstream needs
+# OpenSSL 4 and Boost 1.87 or newer, newer than Ubuntu 24.04's. Needs CMake
+# (upstream's minimum or newer), Ninja, patch, Perl (for OpenSSL) and a compiler with
 # C++20 module support (Clang 19+ or GCC 16+, which upstream checks); set CC and
 # CXX to pick it. Uses ccache when it is installed.
 set -euo pipefail

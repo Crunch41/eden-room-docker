@@ -17,26 +17,30 @@ Keep the web service in static room builds:
   it).
 - src/web_service is added before src/CMakeLists.txt returns for the
   static room.
+- YUZU_STATIC_ROOM no longer forces OpenSSL from the system. Upstream
+  needs OpenSSL 4.0 or newer, which Debian and Ubuntu don't ship yet,
+  so the room builds the OpenSSL version upstream pins (cpmfile.json)
+  like its other dependencies. A system OpenSSL that is new enough is
+  still used without -DCPMUTIL_FORCE_BUNDLED=ON.
 
 The web service only needs libraries the room already links
 (Hydrocarbon, Jacinth, OpenSSL); upstream dropped cpp-jwt with the old
 token verification. With -DCPMUTIL_FORCE_BUNDLED=ON the build needs
-only OpenSSL from the system; Boost is bundled, since upstream needs
-1.87 or newer.
+no libraries from the system.
 
 Tested by building yuzu_room_standalone with -DYUZU_STATIC_ROOM=ON
 -DENABLE_WEB_SERVICE=ON and running tests/test_room_protocol.py
 against the binary.
 ---
- CMakeLists.txt     | 1 -
+ CMakeLists.txt     | 2 --
  src/CMakeLists.txt | 8 ++++----
- 2 files changed, 4 insertions(+), 5 deletions(-)
+ 2 files changed, 4 insertions(+), 6 deletions(-)
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 1a719f7d6b7374a3d2c6e4a63755214f83aaaa16..c2c6e4ebe01c4af9ee35a2eaffa71bb0e9054ee7 100644
+index 1a719f7d6b7374a3d2c6e4a63755214f83aaaa16..153a1d0c48d0b04afbe8b34c07d6220c5eeb2a5c 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -67,7 +67,6 @@ if (YUZU_STATIC_ROOM)
+@@ -67,14 +67,12 @@ if (YUZU_STATIC_ROOM)
      set(ENABLE_UPDATE_CHECKER OFF)
      set(USE_DISCORD_PRESENCE OFF)
      set(BUILD_TESTING OFF)
@@ -44,6 +48,13 @@ index 1a719f7d6b7374a3d2c6e4a63755214f83aaaa16..c2c6e4ebe01c4af9ee35a2eaffa71bb0
      set(ENABLE_LIBUSB OFF)
  
      # allow static libs for boost though
+     set(Boost_USE_STATIC_LIBS ON)
+     set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
+     set(OPENSSL_USE_STATIC_LIBS ON)
+-    set(OpenSSL_FORCE_SYSTEM ON)
+ 
+     set(zstd_FORCE_BUNDLED ON)
+ endif()
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
 index 891f7ecc0a4b35be4218dee69114cc43ad5ee694..fc4279e19790a4a111181f14a46af84c432e0a5f 100644
 --- a/src/CMakeLists.txt

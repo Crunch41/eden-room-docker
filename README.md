@@ -232,7 +232,7 @@ The other tests cover the scripts: `tests/test_entrypoint.py` (exit status and s
 
 ## Changing a patch
 
-You need Git, Bash and Python 3. Building needs Linux with CMake, Ninja, `patch`, Clang 21+ (with `clang-scan-deps`) or GCC 16+ (upstream uses C++20 modules) and the OpenSSL development files; the tests need `libenet7`. On Ubuntu 24.04: `clang-21 clang-tools-21` from LLVM's apt repository (apt.llvm.org) and `ninja-build patch libssl-dev libenet7`, with `CC=/usr/lib/llvm-21/bin/clang CXX=/usr/lib/llvm-21/bin/clang++`; Clang 19 and 20 fail on upstream's modules.
+You need Git, Bash and Python 3. Building needs Linux with CMake, Ninja, `patch`, Clang 21+ (with `clang-scan-deps`) or GCC 16+ (upstream uses C++20 modules) and Perl, which builds the OpenSSL that upstream pins; the tests need `libenet7`. On Ubuntu 24.04: `clang-21 clang-tools-21` from LLVM's apt repository (apt.llvm.org) and `ninja-build patch libenet7`, with `CC=/usr/lib/llvm-21/bin/clang CXX=/usr/lib/llvm-21/bin/clang++`; Clang 19 and 20 fail on upstream's modules.
 
 ```sh
 scripts/patches.sh prepare      # clone Eden into work/upstream and apply the patches as commits
