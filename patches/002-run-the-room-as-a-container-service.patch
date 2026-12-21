@@ -205,7 +205,7 @@ index b070a5522a319b41e22df75fd293bdc14dd40f02..aa256889e8b9a7aa9fb8e94867c81cba
      ColorConsoleBackend color_console_backend{};
  #ifndef __OPENORBIS__
 diff --git a/src/dedicated_room/yuzu_room.cpp b/src/dedicated_room/yuzu_room.cpp
-index 75884e9b2e5fe938ab4258241ed6be2a9ce38619..71da05e0e3e94db87a62605513531c94f77dde7b 100644
+index 86257e5bef495c16eb056fd7b23724c1a9900891..e8995e7219b45debf889356664d187e5c97bf71d 100644
 --- a/src/dedicated_room/yuzu_room.cpp
 +++ b/src/dedicated_room/yuzu_room.cpp
 @@ -7,7 +7,10 @@
@@ -219,7 +219,7 @@ index 75884e9b2e5fe938ab4258241ed6be2a9ce38619..71da05e0e3e94db87a62605513531c94
  #include <fstream>
  #include <iostream>
  #include <memory>
-@@ -69,14 +72,23 @@ static void PrintHelp(const char* argv0) {
+@@ -67,14 +70,23 @@ static void PrintHelp(const char* argv0) {
  }
  
  static void PrintVersion() {
@@ -246,7 +246,7 @@ index 75884e9b2e5fe938ab4258241ed6be2a9ce38619..71da05e0e3e94db87a62605513531c94
  static Network::Room::BanList LoadBanList(const std::string& path) {
      std::ifstream file;
      Common::FS::OpenFileStream(file, path, std::ios_base::in);
-@@ -169,7 +181,7 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
+@@ -167,7 +179,7 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
          {"password", required_argument, 0, 'w'},
          {"preferred-game", required_argument, 0, 'g'},
          {"preferred-game-id", required_argument, 0, 'i'},
@@ -255,7 +255,7 @@ index 75884e9b2e5fe938ab4258241ed6be2a9ce38619..71da05e0e3e94db87a62605513531c94
          {"web-api-url", required_argument, 0, 'a'},
          {"ban-list-file", required_argument, 0, 'b'},
          {"log-file", required_argument, 0, 'l'},
-@@ -184,6 +196,9 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
+@@ -182,6 +194,9 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
      Common::Log::SetColorConsoleBackendEnabled(true);
      Common::Log::Start();
  
@@ -265,7 +265,7 @@ index 75884e9b2e5fe938ab4258241ed6be2a9ce38619..71da05e0e3e94db87a62605513531c94
      while (optind < argc) {
          int arg = getopt_long(argc, argv, "n:d:s:p:m:w:g:u:t:a:i:l:hv", long_options, &option_index);
          if (arg != -1) {
-@@ -309,22 +324,18 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
+@@ -307,22 +322,18 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
          if (announce) {
              announce_session->Start();
          }

@@ -145,10 +145,10 @@ index aa256889e8b9a7aa9fb8e94867c81cba18ebdfab..c1089b3a678d6593abfe741977db0523
          return std::format("{} {} <{}> {}\n", time, class_name, level_name, message);
      }
 diff --git a/src/network/room.cpp b/src/network/room.cpp
-index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efba082e546 100644
+index 741662684b9733be1484a005594bb7f9467ba0e4..80b7f01a36445c9b6a78f37da95033a6ee9a06ab 100644
 --- a/src/network/room.cpp
 +++ b/src/network/room.cpp
-@@ -8,6 +8,8 @@
+@@ -12,6 +12,8 @@ module;
  #include <chrono>
  #include <cstdlib>
  #include <exception>
@@ -157,7 +157,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
  #include <iomanip>
  #include <mutex>
  #include <random>
-@@ -93,6 +95,71 @@ RelayMode ReadRelayMode() {
+@@ -109,6 +111,71 @@ RelayMode ReadRelayMode() {
      LOG_WARNING(Network, "Unknown EDEN_ROOM_RELAY_MODE '{}', using unsequenced", value);
      return unsequenced;
  }
@@ -229,7 +229,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
  } // namespace
  
  class Room::RoomImpl {
-@@ -138,6 +205,11 @@ public:
+@@ -154,6 +221,11 @@ public:
      const u32 peer_timeout_max_ms = (std::max)(
          peer_timeout_min_ms, EnvNumber("EDEN_ROOM_PEER_TIMEOUT_MAX", 60000, 1, 3600000));
      const u32 ping_interval_ms = EnvNumber("EDEN_ROOM_PING_INTERVAL", 100, 1, 3600000);
@@ -241,7 +241,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
  
      struct RelayBudget {
          std::chrono::steady_clock::time_point window_start{};
-@@ -150,6 +222,148 @@ public:
+@@ -166,6 +238,148 @@ public:
      static constexpr auto JoinRateLimit = std::chrono::seconds(1);
      static constexpr auto JoinRateLimitPruneAge = std::chrono::minutes(10);
  
@@ -390,7 +390,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
      RoomImpl() {}
  
      /// Thread that receives and dispatches network packets
-@@ -273,10 +487,12 @@ public:
+@@ -289,10 +503,12 @@ public:
      void SendCloseMessage();
  
      /**
@@ -405,7 +405,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
  
      /**
       * Sends the information about the room, along with the list of members
-@@ -350,6 +566,33 @@ public:
+@@ -366,6 +582,33 @@ public:
       * @return whether anyone was sent it; if not, the caller still owns the packet
       */
      bool SendToOthers(ENetPeer* sender, ENetPacket* packet);
@@ -439,7 +439,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
  };
  
  // RoomImpl
-@@ -432,12 +675,20 @@ void Room::RoomImpl::StartLoop() {
+@@ -448,12 +691,20 @@ void Room::RoomImpl::StartLoop() {
              if (enet_host_service(server, &event, 1) > 0) {
                  dispatch();
              }
@@ -460,7 +460,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
          // Close the connection to all members:
          SendCloseMessage();
      });
-@@ -554,7 +805,16 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
+@@ -570,7 +821,16 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
      }
  
      // Notify everyone that the user has joined.
@@ -478,7 +478,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
  
      {
          std::lock_guard lock(member_mutex);
-@@ -601,6 +861,9 @@ void Room::RoomImpl::HandleModKickPacket(const ENetEvent* event) {
+@@ -617,6 +877,9 @@ void Room::RoomImpl::HandleModKickPacket(const ENetEvent* event) {
  
          // Notify the kicked member
          SendUserKicked(target_member->peer);
@@ -488,7 +488,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
  
          std::array<char, 256> ip_raw{};
          enet_address_get_host_ip(&target_member->peer->address, ip_raw.data(), sizeof(ip_raw) - 1);
-@@ -646,6 +909,9 @@ void Room::RoomImpl::HandleModBanPacket(const ENetEvent* event) {
+@@ -662,6 +925,9 @@ void Room::RoomImpl::HandleModBanPacket(const ENetEvent* event) {
  
          // Notify the banned member
          SendUserBanned(target_member->peer);
@@ -498,7 +498,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
  
          nickname = target_member->nickname;
  
-@@ -934,14 +1200,17 @@ void Room::RoomImpl::SendCloseMessage() {
+@@ -950,14 +1216,17 @@ void Room::RoomImpl::SendCloseMessage() {
  }
  
  void Room::RoomImpl::SendStatusMessage(StatusMessageTypes type, const std::string& nickname,
@@ -517,7 +517,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
          if (!members.empty()) {
              ENetPacket* enet_packet =
                  enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
-@@ -954,19 +1223,23 @@ void Room::RoomImpl::SendStatusMessage(StatusMessageTypes type, const std::strin
+@@ -970,19 +1239,23 @@ void Room::RoomImpl::SendStatusMessage(StatusMessageTypes type, const std::strin
  
      const std::string display_name =
          username.empty() ? nickname : std::format("{} ({})", nickname, username);
@@ -545,7 +545,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
          break;
      case IdAddressUnbanned:
          LOG_INFO(Network, "{} has been unbanned.", display_name);
-@@ -1022,10 +1295,12 @@ bool Room::RoomImpl::AcceptRelayPacket(const ENetEvent* event, std::size_t heade
+@@ -1038,10 +1311,12 @@ bool Room::RoomImpl::AcceptRelayPacket(const ENetEvent* event, std::size_t heade
                                         const char* kind) {
      const std::size_t size = event->packet->dataLength;
      if (size < header_size) {
@@ -558,7 +558,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
          LOG_WARNING(Network, "Dropping oversized {} packet ({} bytes)", kind, size);
          return false;
      }
-@@ -1042,6 +1317,7 @@ bool Room::RoomImpl::AcceptRelayPacket(const ENetEvent* event, std::size_t heade
+@@ -1058,6 +1333,7 @@ bool Room::RoomImpl::AcceptRelayPacket(const ENetEvent* event, std::size_t heade
                  LOG_WARNING(Network, "Relay budget exceeded, dropping {} packets for up to 1s",
                              kind);
              }
@@ -566,7 +566,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
              return false;
          }
      }
-@@ -1087,6 +1363,10 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
+@@ -1103,6 +1379,10 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
      bool broadcast;
      in_packet.Read(broadcast); // Broadcast
  
@@ -577,7 +577,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
      // Game data is UDP and takes the relay mode. A TCP stream breaks if any of it is lost or
      // reordered, so TCP proxy packets stay reliable.
      const enet_uint32 flags = protocol == static_cast<u8>(Protocol::TCP)
-@@ -1104,6 +1384,7 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
+@@ -1120,6 +1400,7 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
          for (const auto& member : members) {
              if (member.peer != event->peer) {
                  sent_packet = true;
@@ -585,7 +585,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
                  enet_peer_send(member.peer, 0, enet_packet);
              }
          }
-@@ -1125,6 +1406,9 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
+@@ -1141,6 +1422,9 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
                        "{}.{}.{}.{}",
                        destination_address[0], destination_address[1], destination_address[2],
                        destination_address[3]);
@@ -595,7 +595,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
              if (!unknown_ip_broadcast || !SendToOthers(event->peer, enet_packet)) {
                  enet_packet_destroy(enet_packet);
              }
-@@ -1155,6 +1439,9 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
+@@ -1171,6 +1455,9 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
      bool broadcast;
      in_packet.Read(broadcast); // Broadcast
  
@@ -605,7 +605,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
      // LDN packets are the session's control messages (LDNPacketType: Scan, ScanResp, Connect,
      // SyncNetwork, Disconnect, DestroyNetwork); game data travels as proxy packets. Clients send
      // Connect, ScanResp and SyncNetwork once and never retry them, so a lost one fails a join or
-@@ -1171,6 +1458,7 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
+@@ -1187,6 +1474,7 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
          for (const auto& member : members) {
              if (member.peer != event->peer) {
                  sent_packet = true;
@@ -613,7 +613,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
                  enet_peer_send(member.peer, 0, enet_packet);
              }
          }
-@@ -1192,6 +1480,9 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
+@@ -1208,6 +1496,9 @@ void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
                        "{}.{}.{}.{}",
                        destination_address[0], destination_address[1], destination_address[2],
                        destination_address[3]);
@@ -623,7 +623,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
              if (!unknown_ip_broadcast || !SendToOthers(event->peer, enet_packet)) {
                  enet_packet_destroy(enet_packet);
              }
-@@ -1246,7 +1537,7 @@ void Room::RoomImpl::HandleChatPacket(const ENetEvent* event) {
+@@ -1262,7 +1553,7 @@ void Room::RoomImpl::HandleChatPacket(const ENetEvent* event) {
  
      enet_host_flush(server);
  
@@ -632,7 +632,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
  }
  
  void Room::RoomImpl::HandleGameInfoPacket(const ENetEvent* event) {
-@@ -1273,12 +1564,28 @@ void Room::RoomImpl::HandleGameInfoPacket(const ENetEvent* event) {
+@@ -1289,12 +1580,28 @@ void Room::RoomImpl::HandleGameInfoPacket(const ENetEvent* event) {
          if (member != members.end()) {
              member->game_info = game_info;
  
@@ -663,7 +663,7 @@ index af0bf5fb6dbf9a5392d7ea80e634dfa8daee16d0..813a0060aa6276317d4e9d04b8d23efb
          }
      }
      BroadcastRoomInformation();
-@@ -1305,14 +1612,313 @@ void Room::RoomImpl::HandleClientDisconnection(ENetPeer* client) {
+@@ -1321,14 +1628,313 @@ void Room::RoomImpl::HandleClientDisconnection(ENetPeer* client) {
      }
  
      relay_budget.erase(client);

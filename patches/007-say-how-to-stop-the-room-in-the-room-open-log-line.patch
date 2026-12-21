@@ -14,10 +14,10 @@ lets 002 apply with a clean 3-way merge.
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/src/dedicated_room/yuzu_room.cpp b/src/dedicated_room/yuzu_room.cpp
-index 71da05e0e3e94db87a62605513531c94f77dde7b..035a6631ca606597a28cbdc9358f04c59ac64a33 100644
+index e8995e7219b45debf889356664d187e5c97bf71d..69b69b9309f3cb7dbb2175ae7baacb8b5a6b9924 100644
 --- a/src/dedicated_room/yuzu_room.cpp
 +++ b/src/dedicated_room/yuzu_room.cpp
-@@ -314,7 +314,7 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
+@@ -312,7 +312,7 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
              LOG_INFO(Network, "Failed to create room: ");
              std::exit(-1);
          }

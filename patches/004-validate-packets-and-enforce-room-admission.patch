@@ -82,12 +82,12 @@ not (a kick request is denied).
  1 file changed, 203 insertions(+), 8 deletions(-)
 
 diff --git a/src/network/room.cpp b/src/network/room.cpp
-index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03ac99c7327 100644
+index 6776f7b3085f2502803764b8e15eeb587bfe86d3..d6cb293f7e6884885b3ef0620b8f46f911d3dfbd 100644
 --- a/src/network/room.cpp
 +++ b/src/network/room.cpp
-@@ -5,6 +5,9 @@
- 
+@@ -9,6 +9,9 @@ module;
  #include <algorithm>
+ #include <array>
  #include <atomic>
 +#include <chrono>
 +#include <cstdlib>
@@ -95,15 +95,15 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
  #include <iomanip>
  #include <mutex>
  #include <random>
-@@ -13,6 +16,7 @@
- #include <sstream>
+@@ -18,6 +21,7 @@ module;
  #include <thread>
  #include <format>
+ #include <cstring>
 +#include <unordered_map>
  
  #include "common/logging.h"
- #include "enet/enet.h"
-@@ -21,6 +25,42 @@
+ 
+@@ -37,6 +41,42 @@ import :packet;
  
  namespace Network {
  
@@ -146,7 +146,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
  class Room::RoomImpl {
  public:
      ENetHost* server = nullptr; ///< Network interface.
-@@ -47,6 +87,25 @@ public:
+@@ -63,6 +103,25 @@ public:
      IPBanList ip_ban_list;             ///< List of banned IP addresses
      mutable std::mutex ban_list_mutex; ///< Mutex for the ban lists
  
@@ -172,7 +172,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
      RoomImpl() {}
  
      /// Thread that receives and dispatches network packets
-@@ -228,16 +287,41 @@ public:
+@@ -244,16 +303,41 @@ public:
       * to all other clients.
       */
      void HandleClientDisconnection(ENetPeer* client);
@@ -214,7 +214,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
                      switch (event.packet->data[0]) {
                      case IdJoinRequest:
                          HandleJoinRequest(&event);
-@@ -278,6 +362,11 @@ void Room::RoomImpl::StartLoop() {
+@@ -294,6 +378,11 @@ void Room::RoomImpl::StartLoop() {
                      break;
                  }
              }
@@ -226,7 +226,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
          }
          // Close the connection to all members:
          SendCloseMessage();
-@@ -285,6 +374,21 @@ void Room::RoomImpl::StartLoop() {
+@@ -301,6 +390,21 @@ void Room::RoomImpl::StartLoop() {
  }
  
  void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
@@ -248,7 +248,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
      {
          std::lock_guard lock(member_mutex);
          if (members.size() >= room_information.member_slots) {
-@@ -310,6 +414,12 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
+@@ -326,6 +430,12 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
      std::string token;
      packet.Read(token);
  
@@ -261,7 +261,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
      if (pass != password) {
          SendWrongPassword(event->peer);
          return;
-@@ -357,6 +467,7 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
+@@ -373,6 +483,7 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
                        member.nickname) != username_ban_list.end()) {
  
              SendUserBanned(event->peer);
@@ -269,7 +269,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
              return;
          }
  
-@@ -367,6 +478,7 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
+@@ -383,6 +494,7 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
  
          if (std::find(ip_ban_list.begin(), ip_ban_list.end(), ip) != ip_ban_list.end()) {
              SendUserBanned(event->peer);
@@ -277,7 +277,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
              return;
          }
      }
-@@ -401,6 +513,11 @@ void Room::RoomImpl::HandleModKickPacket(const ENetEvent* event) {
+@@ -417,6 +529,11 @@ void Room::RoomImpl::HandleModKickPacket(const ENetEvent* event) {
      std::string nickname;
      packet.Read(nickname);
  
@@ -289,7 +289,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
      std::string ip;
      {
          std::lock_guard lock(member_mutex);
-@@ -441,6 +558,11 @@ void Room::RoomImpl::HandleModBanPacket(const ENetEvent* event) {
+@@ -457,6 +574,11 @@ void Room::RoomImpl::HandleModBanPacket(const ENetEvent* event) {
      std::string nickname;
      packet.Read(nickname);
  
@@ -301,7 +301,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
      std::string ip;
      {
          std::lock_guard lock(member_mutex);
-@@ -499,6 +621,11 @@ void Room::RoomImpl::HandleModUnbanPacket(const ENetEvent* event) {
+@@ -515,6 +637,11 @@ void Room::RoomImpl::HandleModUnbanPacket(const ENetEvent* event) {
      std::string address;
      packet.Read(address);
  
@@ -313,7 +313,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
      bool unbanned = false;
      {
          std::lock_guard lock(ban_list_mutex);
-@@ -559,13 +686,15 @@ bool Room::RoomImpl::HasModPermission(const ENetPeer* client) const {
+@@ -575,13 +702,15 @@ bool Room::RoomImpl::HasModPermission(const ENetPeer* client) const {
      if (sending_member == members.end()) {
          return false;
      }
@@ -335,7 +335,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
  }
  
  void Room::RoomImpl::SendNameCollision(ENetPeer* client) {
-@@ -576,6 +705,8 @@ void Room::RoomImpl::SendNameCollision(ENetPeer* client) {
+@@ -592,6 +721,8 @@ void Room::RoomImpl::SendNameCollision(ENetPeer* client) {
          enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
      enet_peer_send(client, 0, enet_packet);
      enet_host_flush(server);
@@ -344,7 +344,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
  }
  
  void Room::RoomImpl::SendIPCollision(ENetPeer* client) {
-@@ -586,6 +717,8 @@ void Room::RoomImpl::SendIPCollision(ENetPeer* client) {
+@@ -602,6 +733,8 @@ void Room::RoomImpl::SendIPCollision(ENetPeer* client) {
          enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
      enet_peer_send(client, 0, enet_packet);
      enet_host_flush(server);
@@ -353,7 +353,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
  }
  
  void Room::RoomImpl::SendWrongPassword(ENetPeer* client) {
-@@ -596,6 +729,8 @@ void Room::RoomImpl::SendWrongPassword(ENetPeer* client) {
+@@ -612,6 +745,8 @@ void Room::RoomImpl::SendWrongPassword(ENetPeer* client) {
          enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
      enet_peer_send(client, 0, enet_packet);
      enet_host_flush(server);
@@ -362,7 +362,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
  }
  
  void Room::RoomImpl::SendRoomIsFull(ENetPeer* client) {
-@@ -606,6 +741,8 @@ void Room::RoomImpl::SendRoomIsFull(ENetPeer* client) {
+@@ -622,6 +757,8 @@ void Room::RoomImpl::SendRoomIsFull(ENetPeer* client) {
          enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
      enet_peer_send(client, 0, enet_packet);
      enet_host_flush(server);
@@ -371,7 +371,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
  }
  
  void Room::RoomImpl::SendVersionMismatch(ENetPeer* client) {
-@@ -617,6 +754,8 @@ void Room::RoomImpl::SendVersionMismatch(ENetPeer* client) {
+@@ -633,6 +770,8 @@ void Room::RoomImpl::SendVersionMismatch(ENetPeer* client) {
          enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
      enet_peer_send(client, 0, enet_packet);
      enet_host_flush(server);
@@ -380,7 +380,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
  }
  
  void Room::RoomImpl::SendJoinSuccess(ENetPeer* client, IPv4Address fake_ip) {
-@@ -794,7 +933,45 @@ IPv4Address Room::RoomImpl::GenerateFakeIPAddress() {
+@@ -810,7 +949,45 @@ IPv4Address Room::RoomImpl::GenerateFakeIPAddress() {
      return IPv4Address{192, 168, 0, 0};
  }
  
@@ -426,7 +426,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
      Packet in_packet;
      in_packet.Append(event->packet->data, event->packet->dataLength);
      in_packet.IgnoreBytes(sizeof(u8)); // Message type
-@@ -853,6 +1030,13 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
+@@ -869,6 +1046,13 @@ void Room::RoomImpl::HandleProxyPacket(const ENetEvent* event) {
  }
  
  void Room::RoomImpl::HandleLdnPacket(const ENetEvent* event) {
@@ -440,7 +440,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
      Packet in_packet;
      in_packet.Append(event->packet->data, event->packet->dataLength);
  
-@@ -913,6 +1097,10 @@ void Room::RoomImpl::HandleChatPacket(const ENetEvent* event) {
+@@ -929,6 +1113,10 @@ void Room::RoomImpl::HandleChatPacket(const ENetEvent* event) {
      in_packet.IgnoreBytes(sizeof(u8)); // Ignore the message type
      std::string message;
      in_packet.Read(message);
@@ -451,7 +451,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
      auto CompareNetworkAddress = [event](const Member member) -> bool {
          return member.peer == event->peer;
      };
-@@ -961,6 +1149,11 @@ void Room::RoomImpl::HandleGameInfoPacket(const ENetEvent* event) {
+@@ -977,6 +1165,11 @@ void Room::RoomImpl::HandleGameInfoPacket(const ENetEvent* event) {
      in_packet.Read(game_info.id);
      in_packet.Read(game_info.version);
  
@@ -463,7 +463,7 @@ index 3624a6e39987915f9452b476c7c02a222002cb25..67646720a53895365025ab6f335ab03a
      {
          std::lock_guard lock(member_mutex);
          auto member = std::find_if(members.begin(), members.end(),
-@@ -1001,8 +1194,10 @@ void Room::RoomImpl::HandleClientDisconnection(ENetPeer* client) {
+@@ -1017,8 +1210,10 @@ void Room::RoomImpl::HandleClientDisconnection(ENetPeer* client) {
          }
      }
  
