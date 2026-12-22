@@ -66,7 +66,12 @@ a.p:hover { color: var(--accent); text-decoration: underline; }
 .scroll { overflow-x: auto; }
 @media (max-width: 800px) {
   .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat b { white-space: normal !important; overflow-wrap: anywhere; }
   .two { grid-template-columns: minmax(0, 1fr); }
+  .games { grid-template-columns: minmax(0, 1fr); }
+  .gt { white-space: normal; overflow-wrap: anywhere; }
+  table.cols { table-layout: auto; min-width: 100%; width: auto; }
+  table.cols col { width: auto !important; }
 }
 </style>
 </head>
