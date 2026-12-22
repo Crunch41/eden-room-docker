@@ -8,17 +8,21 @@
 
 The clients need the ENet shared library (libenet7 on Debian and Ubuntu). No game or
 account is involved. The checks follow the patches: admission and rejection, join rate
-limiting, local moderator rights, packet validation, relay (byte for byte, including to
-unknown addresses, and the delivery each kind of packet gets), the console log labels,
-DIAG (including what it sees of a member whose packets to the room are delayed, lost and
-paused), the one line --version prints, and a clean SIGTERM stop. A public room is also stopped
-while it unregisters from a stand-in lobby, also one that is slow to answer, and must save its
-ban list first and log no error (the stand-in answers the DELETE like the real lobby); its updates
-must list players in the lobby's format, and it must register again when the lobby has dropped
-it (404). The image reaches that lobby through host.docker.internal. With --binary, a room whose log can't be
-written is stopped too. --stress runs unsequenced relay with fragmenting packets
-while members join, leave, vanish and time out, then stops the room under load; build the
-room with a sanitizer to use it.
+limiting, a member that joins twice, local moderator rights, packet validation, relay (byte
+for byte, including to unknown addresses, and the delivery each kind of packet gets), the
+console log labels, short checks (counted, not logged one by one), the sessions file, DIAG
+(including what it sees of a member whose packets to the room are delayed, lost and paused),
+the one line --version prints, and a clean SIGTERM stop.
+
+Public rooms use a stand-in lobby, which the image reaches through host.docker.internal. The
+room is stopped while it registers or unregisters, also with a lobby that is slow to answer,
+and must save its ban list first and log no error (the stand-in answers the DELETE like the
+real lobby). Its updates must list players in the lobby's format, it must keep trying when the
+first registration fails, and it must register again when the lobby has dropped it (404).
+
+With --binary, a room whose log can't be written is stopped too. --stress runs unsequenced
+relay with fragmenting packets while members join, leave, vanish and time out, then stops the
+room under load; build the room with a sanitizer to use it.
 """
 
 import argparse
@@ -198,7 +202,7 @@ class Room:
         ban_list.write_text(self.ban_list_text)
         if self.lobby:
             username, lobby = self.lobby
-            self.extra_args += ["--username", username, "--web-api-url", lobby.url]
+            self.extra_args += [f"--username={username}", "--web-api-url", lobby.url]
         self.log = open(self.temp / "room.log", "wb")
         self.process = subprocess.Popen(
             [self.args.binary, "--room-name", "Generated acceptance", "--port", str(port),
@@ -235,8 +239,8 @@ class Room:
     IMAGE_BAN_LIST = "/home/eden/.local/share/eden-room/ban_list.txt"
     IMAGE_SESSIONS = "/home/eden/.local/share/eden-room/sessions.jsonl"
 
-    def sessions(self):
-        """The sessions file's records (one JSON object per line), or [] if there is no file."""
+    def records(self):
+        """The sessions file's lines (one JSON object each), or [] if there is no file."""
         if self.args.image:  # docker cp writes a tar, and also reads a stopped container
             copied = subprocess.run(["docker", "cp", f"{self.name}:{self.IMAGE_SESSIONS}", "-"],
                                     capture_output=True, timeout=30)
@@ -248,6 +252,10 @@ class Room:
             path = self.temp / "sessions.jsonl"
             text = path.read_text(encoding="utf-8") if path.exists() else ""
         return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+    def sessions(self):
+        """The sessions file without the lines that note that the room is on."""
+        return [record for record in self.records() if "name" in record]
 
     def remove_ban_list(self):
         if self.args.image:
@@ -320,6 +328,15 @@ def run(args, temp):
         old.join("wrong-version", version=NETWORK_VERSION + 98)
         check("version mismatch rejected, peer released", wait(lambda: old.has(VERSION_MISMATCH) and old.disconnected))
         next_join_allowed()
+        # A tool that looks whether the room is up: joins, says it runs no game and leaves.
+        visitor = connect()
+        visitor.join("generated-visitor")
+        check("visitor admitted", wait(lambda: visitor.has(JOIN_SUCCESS)))
+        visitor.send(bytes([SET_GAME_INFO]) + string("") + struct.pack("!Q", 0) + string(""))
+        lib.enet_peer_disconnect(visitor.peer, 0)
+        lib.enet_host_flush(visitor.host)
+        check("visitor leaves at once", wait(lambda: visitor.disconnected))
+        next_join_allowed()
 
         first = connect()
         first.join("generated-first")
@@ -329,6 +346,9 @@ def run(args, temp):
         check("second join within a second refused",
               wait(lambda: hasty.disconnected) and not hasty.has(JOIN_SUCCESS))
         next_join_allowed()
+        first.join("generated-ghost")  # would stay on the member list after first left
+        check("a member can't join a second time on its connection",
+              not wait(lambda: first.has(ROOM_INFORMATION, b"generated-ghost"), 1.1))
         second = connect()
         second.join(MODERATOR)
         check("EDEN_ROOM_MOD_USERNAME on a local address is moderator", wait(lambda: second.has(JOIN_SUCCESS_AS_MOD)))
@@ -392,6 +412,9 @@ def run(args, temp):
                   all(http_get(path)[0] == 404 for path in
                       ("/data/ban_list.txt", "/data/", "/ban_list.txt", "/data/../data/sessions.jsonl.bak")))
 
+        # A member that has done nothing yet is logged too, after a few seconds.
+        check("log shows JOIN of an idle member",
+              wait(lambda: f"JOIN   {MODERATOR} joined  2/2 · " in room.output()))
         log = room.output()
         for label, text in [("JOIN with players, RTT and address", "JOIN   generated-first joined  1/2 · "),
                             ("LEAVE with session length", "LEAVE  generated-first left after "),
@@ -412,10 +435,22 @@ def run(args, temp):
               re.search(r"JOIN   generated-first joined  1/2 · \d+ms · \d+\.\d+\.\d+\.\d+", log) is not None)
         if args.image:
             check("docker logs colours the labels", "\x1b[32mJOIN " in room.output(colour=True))
+            check("log says how to stop the room",
+                  "Room is open. Stop the process to close it cleanly." in log and "Q+Enter" not in log)
         check("SIGTERM stops the room cleanly", room.stop())
 
+        log = room.output()
+        check("a visit under 3 seconds without a game is not logged", "generated-visitor" not in log)
+        check("a refused second join is not logged", "generated-ghost" not in log)
+        check("log counts the short checks", re.search(
+            r" 1 short check on \w{3} \d\d \w{3} \d{4} \(visits under 3 seconds without a game\)", log) is not None)
+        notes = [record["on"] for record in room.records() if "on" in record]
+        check("sessions file notes that the room is on",
+              notes and all(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", note) for note in notes))
         sessions = room.sessions()
         by_end = {(record["name"], record["ended"]): record for record in sessions}
+        check("sessions file leaves out the short check",
+              {record["name"] for record in sessions} == {"generated-first", MODERATOR})
         left = by_end.get(("generated-first", "left"), {})
         check("sessions file records a leave", bool(left))
         check("sessions file: times, length and RTT",
@@ -592,9 +627,11 @@ class Lobby:
     Updates are checked like the real lobby checks them: one whose players are not in the lobby's
     format is answered with 422 and kept in rejected. With drop_room_once, the first accepted
     update that lists a player is answered with 404, as when the lobby has dropped the room, and
-    the room has to register again."""
+    the room has to register again. The first registrations get first_replies, (status, content
+    type, body) each, and every registration is answered after register_delay seconds."""
 
-    def __init__(self, delete_delay=1, for_container=False, drop_room_once=False):
+    def __init__(self, delete_delay=1, for_container=False, drop_room_once=False, first_replies=(),
+                 register_delay=0):
         import http.server
         import threading
         lobby = self
@@ -605,6 +642,7 @@ class Lobby:
         self.dropped = False  # whether an update was answered with 404
         self.unserved = []  # (method, path) of requests the real lobby would not serve
         self.drop_room_once = drop_room_once
+        self.first_replies = list(first_replies)
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"  # the server ignores Expect under HTTP/1.0
@@ -631,7 +669,11 @@ class Lobby:
                 lobby.requests.append((self.command, self.path))
                 if self.command == "POST":
                     lobby.posts.append((self.path, len(body), self.headers.get("Expect")))
-                if self.command == "POST" and self.path == "/lobby":
+                if self.command == "POST" and self.path == "/lobby" and lobby.first_replies:
+                    status, content_type, reply = lobby.first_replies.pop(0)
+                    self.reply(content_type, reply, status=status)
+                elif self.command == "POST" and self.path == "/lobby":
+                    time.sleep(register_delay)
                     self.reply("application/json", json.dumps({
                         "id": "generated-room-id-0123456789abcdef", "externalGuid": "generated-guid",
                         "address": "127.0.0.1", "name": "Generated acceptance", "owner": "generated",
@@ -720,6 +762,64 @@ def public_room(args, temp, delete_delay=1):
                 f"public room stops cleanly within 10 seconds while unregistering{slow}",
                 f"public room saves its ban list when it stops{slow}",
                 f"public room stops without logging an error{slow}"]
+    finally:
+        room.remove()
+        lobby.close()
+
+
+def lobby_first_registration_fails(args, temp):
+    """A room that starts while the lobby is down must be listed once the lobby is back, without a
+    restart. The first registration gets an error page, the second an answer that is not JSON. The
+    room tries every 15 seconds, so this takes about 30."""
+    lobby = Lobby(for_container=bool(args.image), first_replies=[
+        (503, "text/html", "<html><body>503 Service Unavailable</body></html>"),
+        (200, "application/json", "not json")])
+    room = Room(args, temp, lobby=("generated", lobby))
+    registrations = lambda: lobby.requests.count(("POST", "/lobby"))
+    try:
+        room.start()
+        end = time.monotonic() + 50
+        while time.monotonic() < end and not lobby.updates:
+            time.sleep(0.1)
+        warnings = room.output().count("Not in the lobby (")
+        if registrations() != 3 or not lobby.updates or not room.running():
+            print(room.output()[-6000:], file=sys.stderr)
+            raise AssertionError(f"public room keeps trying to register: {lobby.requests}")
+        if warnings != 1:
+            print(room.output()[-6000:], file=sys.stderr)
+            raise AssertionError(f"public room warns once that it is not in the lobby: {warnings} warnings")
+        if not room.stop() or ("DELETE", ROOM_PATH) not in lobby.requests:
+            print(room.output()[-6000:], file=sys.stderr)
+            raise AssertionError("public room registered late stops cleanly and unregisters")
+        return ["public room keeps trying until the lobby takes its registration",
+                "public room warns once that it is not in the lobby",
+                "public room registered late stops cleanly and unregisters"]
+    finally:
+        room.remove()
+        lobby.close()
+
+
+def lobby_never_answers(args, temp):
+    """A room that is stopped while the lobby leaves its registration unanswered must still stop
+    within docker stop's 10 seconds and save its ban list."""
+    lobby = Lobby(for_container=bool(args.image), register_delay=25)
+    room = Room(args, temp, lobby=("generated", lobby))
+    try:
+        room.start()
+        end = time.monotonic() + 10
+        while time.monotonic() < end and ("POST", "/lobby") not in lobby.requests:
+            time.sleep(0.05)
+        if ("POST", "/lobby") not in lobby.requests:
+            print(room.output()[-6000:], file=sys.stderr)
+            raise AssertionError("public room registers")
+        room.remove_ban_list()  # the room writes it again when it stops
+        if not room.stop():
+            print(room.output()[-6000:], file=sys.stderr)
+            raise AssertionError("public room stops cleanly within 10 seconds while registering")
+        if not room.has_ban_list():
+            raise AssertionError("public room saves its ban list when stopped while registering")
+        return ["public room stops cleanly within 10 seconds while registering",
+                "public room saves its ban list when stopped while registering"]
     finally:
         room.remove()
         lobby.close()
@@ -1021,12 +1121,11 @@ def main():
         with tempfile.TemporaryDirectory(prefix="eden-protocol-") as temp:
             for name in public_room(args, temp, delete_delay):
                 print("ok:", name)
-    with tempfile.TemporaryDirectory(prefix="eden-protocol-") as temp:
-        for name in large_lobby_request(args, temp):
-            print("ok:", name)
-    with tempfile.TemporaryDirectory(prefix="eden-protocol-") as temp:
-        for name in lobby_players_and_reregister(args, temp):
-            print("ok:", name)
+    for lobby_test in (lobby_first_registration_fails, lobby_never_answers, large_lobby_request,
+                       lobby_players_and_reregister):
+        with tempfile.TemporaryDirectory(prefix="eden-protocol-") as temp:
+            for name in lobby_test(args, temp):
+                print("ok:", name)
     if args.binary:  # needs a resource limit set on the room's own process
         with tempfile.TemporaryDirectory(prefix="eden-protocol-") as temp:
             for name in unwritable_log(args, temp):

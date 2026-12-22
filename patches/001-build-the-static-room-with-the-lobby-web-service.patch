@@ -1,40 +1,29 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Crunch41 <70764418+Crunch41@users.noreply.github.com>
-Date: Fri, 16 Oct 2026 04:01:19 +1100
+Date: Tue, 22 Dec 2026 13:11:50 +1100
 Subject: [PATCH] Build the static room with the lobby web service
 
 YUZU_STATIC_ROOM configures and builds only the standalone room
 (eden-room) and the libraries it links: no emulator core, video, audio,
 input, Qt, SDL, FFmpeg, Vulkan or LLVM dependencies. That makes it the
-fastest and least fragile way to build a room server, but it also forced
-ENABLE_WEB_SERVICE off, so the room could not announce itself in the
+fastest and least fragile way to build a room server, but it also
+switches the web service off, so the room can't announce itself in the
 public lobby.
 
-Keep the web service in static room builds:
-
-- YUZU_STATIC_ROOM no longer overrides ENABLE_WEB_SERVICE; it follows
-  the normal option (default ON, -DENABLE_WEB_SERVICE=OFF still drops
-  it).
-- src/web_service is added before src/CMakeLists.txt returns for the
-  static room.
-- YUZU_STATIC_ROOM no longer forces OpenSSL from the system. Upstream
-  needs OpenSSL 4.0 or newer, which Debian and Ubuntu don't ship yet,
-  so the room builds the OpenSSL version upstream pins (cpmfile.json)
-  like its other dependencies. A system OpenSSL that is new enough is
-  still used without -DCPMUTIL_FORCE_BUNDLED=ON.
+- YUZU_STATIC_ROOM no longer overrides ENABLE_WEB_SERVICE, and adds
+  src/web_service before src/CMakeLists.txt returns for the static room.
+- YUZU_STATIC_ROOM no longer forces OpenSSL from the system. Eden needs
+  OpenSSL 4.0 or newer, which Debian and Ubuntu don't ship yet, so the
+  room builds the version Eden pins (cpmfile.json) like its other
+  dependencies.
 
 The web service only needs libraries the room already links
-(Hydrocarbon, Jacinth, OpenSSL); upstream dropped cpp-jwt with the old
-token verification. With -DCPMUTIL_FORCE_BUNDLED=ON the build needs
-no libraries from the system.
-
-Tested by building yuzu_room_standalone with -DYUZU_STATIC_ROOM=ON
--DENABLE_WEB_SERVICE=ON and running tests/test_room_protocol.py
-against the binary.
+(Hydrocarbon, Jacinth, OpenSSL). With -DCPMUTIL_FORCE_BUNDLED=ON the
+build needs no libraries from the system.
 ---
  CMakeLists.txt     | 2 --
- src/CMakeLists.txt | 8 ++++----
- 2 files changed, 4 insertions(+), 6 deletions(-)
+ src/CMakeLists.txt | 1 +
+ 2 files changed, 1 insertion(+), 2 deletions(-)
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
 index 1a719f7d6b7374a3d2c6e4a63755214f83aaaa16..153a1d0c48d0b04afbe8b34c07d6220c5eeb2a5c 100644
@@ -56,28 +45,14 @@ index 1a719f7d6b7374a3d2c6e4a63755214f83aaaa16..153a1d0c48d0b04afbe8b34c07d6220c
      set(zstd_FORCE_BUNDLED ON)
  endif()
 diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
-index 891f7ecc0a4b35be4218dee69114cc43ad5ee694..fc4279e19790a4a111181f14a46af84c432e0a5f 100644
+index 891f7ecc0a4b35be4218dee69114cc43ad5ee694..95774afcde62e6689a6dcd51b6ff3c784081b081 100644
 --- a/src/CMakeLists.txt
 +++ b/src/CMakeLists.txt
-@@ -339,6 +339,10 @@ if (YUZU_ROOM_STANDALONE)
-     set_target_properties(yuzu-room PROPERTIES OUTPUT_NAME "eden-room")
+@@ -340,6 +340,7 @@ if (YUZU_ROOM_STANDALONE)
  endif()
  
-+if (ENABLE_WEB_SERVICE)
-+    add_subdirectory(web_service)
-+endif()
-+
  if (YUZU_STATIC_ROOM)
++    add_subdirectory(web_service) # room_patch: the lobby
      return()
  endif()
-@@ -365,10 +369,6 @@ if (ENABLE_QT)
-     add_subdirectory(yuzu)
- endif()
  
--if (ENABLE_WEB_SERVICE)
--    add_subdirectory(web_service)
--endif()
--
- if (ANDROID)
-     add_subdirectory(android/app/src/main/jni)
-     target_include_directories(yuzu-android PRIVATE android/app/src/main)

@@ -1,0 +1,300 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Crunch41 <70764418+Crunch41@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:11:51 +1100
+Subject: [PATCH] Keep the room listed in the public lobby
+
+A public room registers with the lobby web service, updates it every 15
+seconds and unregisters when it stops. Eden's version of this suits a
+session of a few hours. A room that runs for months can drop off the
+list for good, and crashes on the way out.
+
+src/room_patch/lobby.inc wraps Eden's lobby backend, and yuzu_room.cpp
+gives the wrapper to the announce session:
+
+- Registering is tried again every 15 seconds until it works. Eden's
+  announce thread ends when the first registration fails, so a room that
+  started before the network was up stayed unlisted until a restart.
+- A reply without a room ID (a proxy's error page, an outage) counts as
+  a failed registration instead of a room with an empty ID.
+- The announce session registers a dropped room again when the result is
+  "404", but the web client returns "404 Not Found", so that never
+  happened. The wrapper passes on the bare number.
+- An exception in a request is logged and the next request goes ahead,
+  instead of ending the process.
+- The web client has no time limit for an answer. Every request now runs
+  on its own thread and is given up after 30 seconds, or 3 seconds after
+  the room was asked to stop; unregistering gets 5 seconds. A stop stays
+  within docker stop's 10 seconds.
+- The ban list is saved before the room unregisters, so a stop that runs
+  out of time can't lose bans.
+
+In Eden's own files:
+
+- RoomJson::Delete runs on a jthread member that used the client and
+  room ID after they were destroyed, and the room crashed. The member is
+  now the last one, so it is joined first.
+- The lobby answers the unregistration with an empty 2xx reply, no
+  content type and no body. The web client logged that as an error, so
+  every clean stop did. It is now a success.
+
+Tests: tests/test_room_protocol.py runs public rooms against a stand-in
+lobby that first refuses to register the room and sends a reply that is
+no JSON, checks the format of every update and of the players in it,
+answers one update with 404 and requires the room to register again, and
+stops the room while the lobby is still answering the DELETE: it
+requires a clean exit, a DELETE request and no error logged during the
+stop, also within 10 seconds when the lobby takes 25 seconds to answer.
+A room that is stopped while the lobby leaves its registration
+unanswered must stop in time too, with its ban list saved.
+---
+ src/dedicated_room/yuzu_room.cpp       |   3 +-
+ src/room_patch/lobby.inc               | 182 +++++++++++++++++++++++++
+ src/web_service/announce_room_json.ixx |   2 +-
+ src/web_service/web_backend.cpp        |   6 +
+ 4 files changed, 191 insertions(+), 2 deletions(-)
+ create mode 100644 src/room_patch/lobby.inc
+
+diff --git a/src/dedicated_room/yuzu_room.cpp b/src/dedicated_room/yuzu_room.cpp
+index 04df5caaa5412ed6df2c9d2a563a20d9db1da5ff..d0bc1109318c31d5d743c89fd57ae9ef3c980a03 100644
+--- a/src/dedicated_room/yuzu_room.cpp
++++ b/src/dedicated_room/yuzu_room.cpp
+@@ -137,6 +137,7 @@ static void SaveBanList(const Network::Room::BanList& ban_list, const std::strin
+ }
+ 
+ #include "room_patch/service.inc"
++#include "room_patch/lobby.inc"
+ 
+ /// Application entry point
+ void LaunchRoom(int argc, char** argv, bool called_by_option) {
+@@ -304,7 +305,7 @@ void LaunchRoom(int argc, char** argv, bool called_by_option) {
+         LOG_INFO(Network, "Room is open. Close with Q+Enter...");
+ #ifdef ENABLE_WEB_SERVICE
+         auto announce_session = std::make_unique<Core::AnnounceMultiplayerSession>(
+-            &WebService::MakeRoomJsonBackend);
++            &RoomPatch::MakeLobby);
+ #else
+         auto announce_session = std::make_unique<Core::AnnounceMultiplayerSession>();
+ #endif
+diff --git a/src/room_patch/lobby.inc b/src/room_patch/lobby.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d9b2813d9f4fb1090d88e67ede5bbbcbcf369ee
+--- /dev/null
++++ b/src/room_patch/lobby.inc
+@@ -0,0 +1,182 @@
++// The room's listing in the public lobby: Eden's own backend (WebService::MakeRoomJsonBackend) with
++// what a room that runs for months needs around it. Included by dedicated_room/yuzu_room.cpp, which
++// gives it to the announce session in place of Eden's.
++
++#ifdef ENABLE_WEB_SERVICE
++namespace RoomPatch {
++
++class Lobby final : public AnnounceMultiplayerRoom::Backend {
++    using Backend = AnnounceMultiplayerRoom::Backend;
++    using WebResult = WebService::WebResult;
++
++public:
++    void SetRoomInformation(const std::string& name, const std::string& description, u16 port,
++                            u32 max_player, u32 net_version, bool has_password,
++                            const AnnounceMultiplayerRoom::GameInfo& preferred_game) override {
++        set_information = [=](Backend& backend) {
++            backend.SetRoomInformation(name, description, port, max_player, net_version,
++                                       has_password, preferred_game);
++        };
++    }
++    void AddPlayer(const AnnounceMultiplayerRoom::Member& member) override {
++        players.push_back(member);
++    }
++    void ClearPlayers() override {
++        players.clear();
++    }
++    AnnounceMultiplayerRoom::RoomList GetRoomList() override {
++        return {}; // Only the emulator's list of rooms asks for it
++    }
++
++    /// Registers the room, trying again every RetryInterval until it works or the room stops.
++    /// Eden's announce thread ends when the first registration fails, for example because the
++    /// network is not up yet, and the room then stayed unlisted until a restart.
++    WebResult Register() override {
++        while (true) {
++            const WebResult result = Send([](Backend& backend) {
++                WebResult reply = backend.Register();
++                // Eden doesn't check the reply. One without the room's ID (an outage, a proxy's
++                // page) leaves the backend unable to update, which Update reports without asking
++                // the lobby.
++                if (reply.result_code == WebResult::Code::Success && reply.returned_data.empty() &&
++                    backend.Update().result_code == WebResult::Code::LibError) {
++                    return WebResult{WebResult::Code::WrongContent, "No room ID in the reply", ""};
++                }
++                return reply;
++            });
++            registered = result.result_code == WebResult::Code::Success;
++            if (registered) {
++                waiting = false;
++                return result;
++            }
++            if (!waiting && !Stopping()) {
++                waiting = true;
++                LOG_WARNING(WebService, "Not in the lobby ({}), trying again every {} seconds",
++                            result.result_string, RetryInterval.count());
++            }
++            const auto next = std::chrono::steady_clock::now() + RetryInterval;
++            while (std::chrono::steady_clock::now() < next) {
++                if (Stopping()) {
++                    return result;
++                }
++                std::this_thread::sleep_for(PollInterval);
++            }
++        }
++    }
++
++    /// Updates the listing. The announce session registers the room again on exactly "404".
++    WebResult Update() override {
++        WebResult result = Send([](Backend& backend) { return backend.Update(); });
++        if (result.result_code == WebResult::Code::HttpError) {
++            // Eden's web client gives the reason phrase too ("404 Not Found"), which never
++            // matched, so a room the lobby had dropped never came back.
++            result.result_string = result.result_string.substr(0, 3);
++        } else if (!registered) {
++            result.result_string = "404";
++        }
++        return result;
++    }
++
++    /// Takes the room off the list when it stops. Saves the ban list first: this waits on the
++    /// network, and a stop that runs out of time (docker stop allows 10 seconds) must not lose
++    /// bans. Eden saves it only afterwards.
++    void Delete() override {
++        const std::string ban_list_file = Option("--ban-list-file");
++        if (const auto room = Network::GetRoom().lock(); room && !ban_list_file.empty()) {
++            SaveBanList(room->GetBanList(), ban_list_file);
++        }
++        if (!registered) {
++            return;
++        }
++        registered = false;
++        // Eden sends the request from a thread that only the backend's destructor waits for.
++        const auto deadline = std::chrono::steady_clock::now() + DeleteLimit;
++        const auto deleted = Ask(
++            std::exchange(lobby, nullptr),
++            [deadline] { return std::chrono::steady_clock::now() > deadline; },
++            [](std::shared_ptr<Backend>& backend) {
++                backend->Delete();
++                backend.reset();
++                return WebResult{WebResult::Code::Success, "", ""};
++            });
++        if (!deleted) {
++            LOG_WARNING(WebService, "The lobby did not answer the unregistration in time");
++        }
++    }
++
++private:
++    static constexpr std::chrono::seconds RetryInterval{15}; ///< As often as Eden updates
++    static constexpr std::chrono::seconds AnswerLimit{30};
++    static constexpr std::chrono::milliseconds PollInterval{50};
++    // Together these keep a stop well within docker stop's 10 seconds.
++    static constexpr std::chrono::seconds StopLimit{3}; ///< For a request already under way
++    static constexpr std::chrono::seconds DeleteLimit{5};
++
++    /// Runs a request on a thread of its own, because Eden's web client has no time limit for an
++    /// answer. Returns nothing when `late` says so before there is one: the request then keeps the
++    /// backend it was given, and ends with the process if the lobby never answers.
++    template <typename Late, typename Request>
++    static std::optional<WebResult> Ask(std::shared_ptr<Backend> backend, Late late,
++                                        Request request) {
++        try {
++            auto task = std::make_shared<std::packaged_task<WebResult()>>(
++                [backend = std::move(backend), request]() mutable { return request(backend); });
++            auto answer = task->get_future();
++            std::thread([task = std::move(task)] { (*task)(); }).detach();
++            while (answer.wait_for(PollInterval) != std::future_status::ready) {
++                if (late()) {
++                    return std::nullopt;
++                }
++            }
++            return answer.get();
++        } catch (const std::exception& e) {
++            LOG_ERROR(WebService, "Lobby request failed: {}", e.what());
++        } catch (...) {
++            LOG_ERROR(WebService, "Lobby request failed with an unknown exception");
++        }
++        return WebResult{WebResult::Code::LibError, "request failed", ""};
++    }
++
++    /// Gives Eden's backend the room as it is now and runs a request with it.
++    template <typename Request>
++    WebResult Send(Request request) {
++        if (!lobby) {
++            lobby = WebService::MakeRoomJsonBackend();
++        }
++        if (set_information) {
++            set_information(*lobby);
++        }
++        lobby->ClearPlayers();
++        for (const auto& player : players) {
++            lobby->AddPlayer(player);
++        }
++        const auto deadline = std::chrono::steady_clock::now() + AnswerLimit;
++        const auto result = Ask(
++            lobby,
++            [deadline] {
++                const auto now = std::chrono::steady_clock::now();
++                return now > deadline || (Stopping() && now > stop_asked.load() + StopLimit);
++            },
++            [request](std::shared_ptr<Backend>& backend) { return request(*backend); });
++        if (!result) {
++            lobby.reset(); // The late request still uses it; the next one gets a new backend
++            registered = false;
++            LOG_WARNING(WebService, "The lobby did not answer in time");
++            return {WebResult::Code::LibError, "no answer in time", ""};
++        }
++        return *result;
++    }
++
++    std::function<void(Backend&)> set_information;
++    std::vector<AnnounceMultiplayerRoom::Member> players;
++    std::shared_ptr<Backend> lobby;
++    bool registered = false;
++    bool waiting = false; ///< Said that registering keeps failing
++};
++
++static std::unique_ptr<AnnounceMultiplayerRoom::Backend> MakeLobby() {
++    return std::make_unique<Lobby>();
++}
++
++} // namespace RoomPatch
++#endif
+diff --git a/src/web_service/announce_room_json.ixx b/src/web_service/announce_room_json.ixx
+index 7ea3abedc466a4540efa2276c976853aa623c2ff..f458db45c1f11501a61f97f0ab869baee403e10a 100644
+--- a/src/web_service/announce_room_json.ixx
++++ b/src/web_service/announce_room_json.ixx
+@@ -43,12 +43,12 @@ public:
+     void Delete() override;
+ 
+ private:
+-    std::vector<std::jthread> detached_tasks;
+     AnnounceMultiplayerRoom::Room room;
+     Client client;
+     std::string host;
+     std::string username;
+     std::string room_id;
++    std::vector<std::jthread> detached_tasks; // room_patch: last, so it ends before the rest
+ };
+ 
+ /// Creates a RoomJson backend using the credentials in the current settings
+diff --git a/src/web_service/web_backend.cpp b/src/web_service/web_backend.cpp
+index ce935b1ee857d075f3ba49cb35e0cb44ad866dfe..c5fc55e201239f3f33e2c3157417c7a56402c441 100644
+--- a/src/web_service/web_backend.cpp
++++ b/src/web_service/web_backend.cpp
+@@ -79,6 +79,12 @@ struct Client::Impl {
+ 
+         auto content_type = res->headers.get("content-type");
+ 
++        // room_patch: the lobby answers an unregistration with an empty 2xx, which is no error
++        if (method == "DELETE" && !content_type && res->body.empty() &&
++            static_cast<int>(res->status_code) < 300) {
++            return WebResult{WebResult::Code::Success, "", ""};
++        }
++
+         if (!content_type) {
+             LOG_ERROR(WebService, "{} to {} returned no content", method, host + path);
+             return WebResult{WebResult::Code::WrongContent, "", ""};

@@ -1,0 +1,1302 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Crunch41 <70764418+Crunch41@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 13:11:52 +1100
+Subject: [PATCH] Check, relay and log room traffic for internet play
+
+Eden's room trusts every packet and every peer, relays games the way a
+local network would, and logs for debugging. A public room needs more.
+
+The code is in src/room_patch/room.inc, which room.cpp includes inside
+RoomImpl. It has its own loop and relay and uses Eden's handlers for the
+rest; Eden's own code only gets the lines that call it. Settings are
+read once, when the room is created.
+
+Packets:
+
+- Empty packets, and join, game info, chat, kick, ban and unban packets
+  that end before their last field, are dropped with a warning.
+- Proxy and LDN packets must hold their whole header (17 and 11 bytes)
+  and are dropped above 1536 bytes. Nintendo's Pia sends at most about
+  1472 bytes of UDP payload, plus up to 21 bytes of room header, so real
+  game traffic passes.
+- EDEN_ROOM_RELAY_BUDGET_KBPS (default 0 = off) limits how many relay
+  bytes per second one member may send.
+- An exception in a handler is logged and the room carries on.
+
+Admission:
+
+- Proxy and LDN packets are relayed only for members. Eden relays them
+  for any connected peer, so a client could skip the join request and
+  with it the password, ban and capacity checks.
+- A member that asks to join again on its connection is ignored. It was
+  added to the list a second time, and one of the two entries stayed
+  there after it left.
+- A rejected peer is disconnected once it has the answer. It kept its
+  slot until the client gave up.
+- One join request per address per second; faster ones are disconnected
+  without an answer.
+- Moderators must be on the local network (10/8, 172.16/12, 192.168/16
+  or 127/8) and have the nickname of the lobby account or of
+  EDEN_ROOM_MOD_USERNAME. In Eden anyone with that nickname is one. A
+  proxy that rewrites addresses to local ones defeats this.
+
+Relay:
+
+- The loop handles every event ENet has queued, flushes once, then waits
+  up to 1 ms for more. Eden handles one event per wait of 5 ms.
+- EDEN_ROOM_RELAY_MODE sets the delivery of game data (UDP proxy
+  packets). "unsequenced" (default) delivers each packet as it arrives.
+  "sequenced" drops packets that arrive late. "reliable" is Eden's: one
+  lost packet holds up everything behind it, from every sender.
+- LDN packets (session control, sent once by clients) and TCP proxy
+  packets are reliable in every mode.
+- Packets to a fake IP that no member holds go to every other member.
+  That happens while a session forms, and dropping them can stall it.
+  EDEN_ROOM_UNKNOWN_IP_FALLBACK=drop restores Eden's drop.
+- Peers keep ENet's send window fully open, time out after 12 to 60
+  seconds instead of 5 to 30, and are pinged every 100 ms instead of 500
+  (EDEN_ROOM_PEER_TIMEOUT_MIN/MAX, EDEN_ROOM_PING_INTERVAL).
+
+Logging (the labels are in logging.inc):
+
+- JOIN, LEAVE, KICK, BAN, CHAT and GAME lines. LEAVE sums up the
+  session: length, last game, RTT and how the connection felt.
+- STAT has a member's raw figures, before the LEAVE line of a member
+  that sent game packets.
+- A visit that ends within 3 seconds without a game, a game packet or a
+  chat message is counted instead of logged. Tools that look whether a
+  room is up do this, some every few minutes. One line a day, and one
+  when the room stops, says how many there were. So the JOIN line of a
+  member that does nothing at first comes 3 seconds late.
+- EDEN_ROOM_SESSIONS_FILE (default empty = off) gets a JSON line for
+  every other finished session. It also gets {"on":"<UTC time>"} when
+  the room starts and at every local midnight, which tells a day without
+  sessions from a day the room was off.
+- EDEN_ROOM_DIAG_INTERVAL_SEC (default 0 = off) adds a DIAG report every
+  that many seconds.
+
+What the figures mean: Eden clients send everything reliably on one ENet
+channel, so when a datagram from a member is lost, ENet holds what
+follows until the client resends it, about 50 ms later on a short route
+and 250 ms across the Pacific. The other players see that member freeze,
+then jump. A hold of 10 ms or more is one up_hold (shorter ones are
+fragments still arriving). A gap of 100 ms to 5 s between game packets
+with no hold in it means the member sent nothing: their PC or emulation
+stalled. The LEAVE line's rating comes from the holds alone: "laggy
+connection" when held 1% of the time or 3 times a minute, "some lag
+spikes" when held once a minute or once for half a second. On the 146
+sessions long enough to rate in a public room's logs this gave 98 good,
+37 with spikes and 11 laggy. The room can't see the loss of its own
+unreliable packets, or anything in the game.
+
+Tests: tests/test_room_protocol.py checks each of these over the ENet
+protocol, except the daily line at midnight.
+---
+ src/network/room.cpp    |   14 +-
+ src/room_patch/room.inc | 1123 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 1133 insertions(+), 4 deletions(-)
+ create mode 100644 src/room_patch/room.inc
+
+diff --git a/src/network/room.cpp b/src/network/room.cpp
+index 6776f7b3085f2502803764b8e15eeb587bfe86d3..cf796e2b64b6a930e81255f5db10e8c2dc05fdce 100644
+--- a/src/network/room.cpp
++++ b/src/network/room.cpp
+@@ -12,6 +12,7 @@ module;
+ #include <iomanip>
+ #include <mutex>
+ #include <random>
++#include "room_patch/std.h"
+ #include <regex>
+ #include <shared_mutex>
+ #include <sstream>
+@@ -244,6 +245,8 @@ public:
+      * to all other clients.
+      */
+     void HandleClientDisconnection(ENetPeer* client);
++
++#include "room_patch/room.inc"
+ };
+ 
+ // RoomImpl
+@@ -551,7 +554,7 @@ void Room::RoomImpl::HandleModGetBanListPacket(const ENetEvent* event) {
+ bool Room::RoomImpl::IsValidNickname(const std::string& nickname) const {
+     // A nickname is valid if it matches the regex and is not already taken by anybody else in the
+     // room.
+-    const std::regex nickname_regex("^[ a-zA-Z0-9._-]{4,20}$");
++    static const std::regex nickname_regex("^[ a-zA-Z0-9._-]{4,20}$");
+     if (!std::regex_match(nickname, nickname_regex))
+         return false;
+ 
+@@ -568,6 +571,7 @@ bool Room::RoomImpl::IsValidFakeIPAddress(const IPv4Address& address) const {
+ }
+ 
+ bool Room::RoomImpl::HasModPermission(const ENetPeer* client) const {
++    if (const auto verdict = ModVerdict(client)) return *verdict; // room_patch
+     std::lock_guard lock(member_mutex);
+     const auto sending_member =
+         std::find_if(members.begin(), members.end(),
+@@ -743,6 +747,7 @@ void Room::RoomImpl::SendStatusMessage(StatusMessageTypes type, const std::strin
+         }
+     }
+     enet_host_flush(server);
++    if (LogStatus(type, nickname, ip)) return; // room_patch
+ 
+     const std::string display_name =
+         username.empty() ? nickname : std::format("{} ({})", nickname, username);
+@@ -964,7 +969,7 @@ void Room::RoomImpl::HandleChatPacket(const ENetEvent* event) {
+ 
+     enet_host_flush(server);
+ 
+-    LOG_INFO(Network, "{}: {}", sending_member->nickname, message);
++    LOG_INFO(Network, "CHAT {}: {}", sending_member->nickname, message);
+ }
+ 
+ void Room::RoomImpl::HandleGameInfoPacket(const ENetEvent* event) {
+@@ -986,7 +991,8 @@ void Room::RoomImpl::HandleGameInfoPacket(const ENetEvent* event) {
+         if (member != members.end()) {
+             member->game_info = game_info;
+ 
+-            if (game_info.name.empty()) {
++            if (NoteGame(*member)) { // room_patch
++            } else if (game_info.name.empty()) {
+                 LOG_INFO(Network, "{} is not playing", member->nickname);
+             } else {
+                 LOG_INFO(Network, "{} is playing {} ({})", member->nickname, game_info.name,
+@@ -1059,7 +1065,7 @@ bool Room::Create(const std::string& name, const std::string& description,
+     room_impl->username_ban_list = ban_list.first;
+     room_impl->ip_ban_list = ban_list.second;
+ 
+-    room_impl->StartLoop();
++    room_impl->StartPatchedLoop(); // room_patch
+     return true;
+ }
+ 
+diff --git a/src/room_patch/room.inc b/src/room_patch/room.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1af3b2540
+--- /dev/null
++++ b/src/room_patch/room.inc
+@@ -0,0 +1,1123 @@
++// The room for players on the internet: packet checks, admission, relay settings, logging and
++// diagnostics on top of Eden's room.cpp, which includes this inside Room::RoomImpl. It uses Eden's
++// members and message handlers directly; Eden's code calls into it at the lines marked
++// "room_patch". Everything but the settings runs on the room's thread, the only one that changes
++// the member list.
++
++    // ---- Helpers
++
++    /// Reads a decimal environment variable. Unset or empty gives the fallback, and so does
++    /// anything outside [min, max], with a warning.
++    static u32 EnvNumber(const char* name, u32 fallback, u32 min, u32 max) {
++        const char* value = std::getenv(name);
++        if (value == nullptr || *value == '\0') {
++            return fallback;
++        }
++        char* end = nullptr;
++        const unsigned long parsed = std::strtoul(value, &end, 10);
++        if (end == value || *end != '\0' || parsed < min || parsed > max) {
++            LOG_WARNING(Network, "Ignoring invalid {} value '{}'", name, value);
++            return fallback;
++        }
++        return static_cast<u32>(parsed);
++    }
++
++    /// Reads an environment variable as text; unset gives an empty string.
++    static std::string EnvString(const char* name) {
++        const char* value = std::getenv(name);
++        return value != nullptr ? std::string(value) : std::string{};
++    }
++
++    /// Largest proxy/LDN packet the room relays. Nintendo's Pia sends UDP payloads of up to about
++    /// 1472 bytes and the room's header adds up to 21, so this passes real game traffic while
++    /// bounding what one packet can make the room broadcast.
++    static constexpr std::size_t MaxRelayPayloadSize = 1536;
++
++    /// RFC 1918 private networks and loopback: the only addresses that may hold moderator rights.
++    static bool IsLocalAddress(const ENetAddress& address) {
++        const auto* ip = reinterpret_cast<const u8*>(&address.host); // network byte order
++        return ip[0] == 10 || (ip[0] == 172 && ip[1] >= 16 && ip[1] <= 31) ||
++               (ip[0] == 192 && ip[1] == 168) || ip[0] == 127;
++    }
++
++    /// Delivery of relayed game data (UDP proxy packets), from EDEN_ROOM_RELAY_MODE:
++    ///   reliable    - Eden's ENET_PACKET_FLAG_RELIABLE: everything is retransmitted and kept in
++    ///                 order, so one lost packet holds up all that follow (head-of-line blocking),
++    ///                 from every sender to that member, since they share one channel.
++    ///   sequenced   - unreliable but sequenced: nothing is retransmitted, a packet that arrives
++    ///                 after a newer one (from any sender) is dropped, and packets wait behind any
++    ///                 lost reliable message on the channel (chat, joins, room information, LDN).
++    ///   unsequenced - unreliable and unordered: delivered as it arrives. The default.
++    /// The unreliable modes add ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT: without it ENet silently
++    /// sends packets above its fragment size (about 1366 bytes) as reliable fragments.
++    /// LDN packets and TCP proxy packets are relayed reliably in every mode (see Relay).
++    struct RelayMode {
++        const char* name;
++        enet_uint32 flags;
++    };
++
++    static RelayMode ReadRelayMode() {
++        constexpr RelayMode reliable{"reliable", ENET_PACKET_FLAG_RELIABLE};
++        constexpr RelayMode sequenced{"sequenced", ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT};
++        constexpr RelayMode unsequenced{
++            "unsequenced", ENET_PACKET_FLAG_UNSEQUENCED | ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT};
++        const std::string value = EnvString("EDEN_ROOM_RELAY_MODE");
++        if (value.empty()) {
++            return unsequenced;
++        }
++        for (const RelayMode& candidate : {reliable, sequenced, unsequenced}) {
++            if (value == candidate.name) {
++                return candidate;
++            }
++        }
++        LOG_WARNING(Network, "Unknown EDEN_ROOM_RELAY_MODE '{}', using unsequenced", value);
++        return unsequenced;
++    }
++
++    /// ENet's packet loss (ENET_PEER_PACKET_LOSS_SCALE units) as a percentage.
++    static double LossPercent(double loss) {
++        return 100.0 * loss / static_cast<double>(ENET_PEER_PACKET_LOSS_SCALE);
++    }
++
++    /// `text` as a JSON string, quotes included.
++    static std::string JsonString(std::string_view text) {
++        std::string out = "\"";
++        for (const char c : text) {
++            switch (c) {
++            case '"':
++                out += "\\\"";
++                break;
++            case '\\':
++                out += "\\\\";
++                break;
++            case '\n':
++                out += "\\n";
++                break;
++            case '\r':
++                out += "\\r";
++                break;
++            case '\t':
++                out += "\\t";
++                break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    out += std::format("\\u{:04x}", static_cast<unsigned>(c));
++                } else {
++                    out += c;
++                }
++            }
++        }
++        return out + "\"";
++    }
++
++    /// A UTC time for the sessions file: 2026-11-23T02:26:52Z.
++    static std::string JsonTime(std::chrono::system_clock::time_point time) {
++        return std::format("\"{:%FT%TZ}\"", std::chrono::floor<std::chrono::seconds>(time));
++    }
++
++    static std::tm LocalTime(std::chrono::system_clock::time_point time) {
++        const std::time_t seconds = std::chrono::system_clock::to_time_t(time);
++        std::tm local{};
++        localtime_r(&seconds, &local);
++        return local;
++    }
++
++    /// A session length for the log: 45s, 36m44s, 6h27m.
++    static std::string FormatDuration(std::chrono::steady_clock::duration duration) {
++        const auto secs = std::chrono::duration_cast<std::chrono::seconds>(duration).count();
++        if (secs < 60) {
++            return std::format("{}s", secs);
++        }
++        if (secs < 3600) {
++            return std::format("{}m{:02d}s", secs / 60, secs % 60);
++        }
++        return std::format("{}h{:02d}m", secs / 3600, (secs % 3600) / 60);
++    }
++
++    static u32 Milliseconds(std::chrono::steady_clock::duration duration) {
++        return static_cast<u32>(
++            std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
++    }
++
++    /// Whether ENet is holding reliable commands from the peer that arrived after one still missing
++    /// (or the rest of a fragmented packet). They wait in the channel until the gap is filled.
++    static bool Held(const ENetPeer* peer) {
++        return peer->state == ENET_PEER_STATE_CONNECTED && peer->channelCount > 0 &&
++               !enet_list_empty(&peer->channels[0].incomingReliableCommands);
++    }
++
++    // ---- Settings (EDEN_ROOM_* environment variables, read once when the room is created) and state
++
++    /// Relay budget per member in bytes per second (EDEN_ROOM_RELAY_BUDGET_KBPS, 0 = off).
++    const u64 relay_budget_bytes =
++        u64{EnvNumber("EDEN_ROOM_RELAY_BUDGET_KBPS", 0, 0, 1000000)} * 1024;
++    /// A moderator besides the lobby account (EDEN_ROOM_MOD_USERNAME); empty means none.
++    const std::string mod_username = EnvString("EDEN_ROOM_MOD_USERNAME");
++    /// Delivery of relayed game data (EDEN_ROOM_RELAY_MODE, see RelayMode).
++    const RelayMode relay_mode = ReadRelayMode();
++    /// Relay packets to a fake IP that no member holds to every other member, unless
++    /// EDEN_ROOM_UNKNOWN_IP_FALLBACK is "drop".
++    const bool unknown_ip_broadcast = EnvString("EDEN_ROOM_UNKNOWN_IP_FALLBACK") != "drop";
++    /// ENet peer timing (EDEN_ROOM_PEER_TIMEOUT_MIN/MAX, EDEN_ROOM_PING_INTERVAL), in ms.
++    const u32 peer_timeout_min_ms = EnvNumber("EDEN_ROOM_PEER_TIMEOUT_MIN", 12000, 1, 3600000);
++    const u32 peer_timeout_max_ms = (std::max)(
++        peer_timeout_min_ms, EnvNumber("EDEN_ROOM_PEER_TIMEOUT_MAX", 60000, 1, 3600000));
++    const u32 ping_interval_ms = EnvNumber("EDEN_ROOM_PING_INTERVAL", 100, 1, 3600000);
++    /// Seconds between DIAG reports (EDEN_ROOM_DIAG_INTERVAL_SEC, 0 = off).
++    const u32 diag_interval_sec = EnvNumber("EDEN_ROOM_DIAG_INTERVAL_SEC", 0, 0, 3600);
++    /// File that gets one JSON line per finished session (EDEN_ROOM_SESSIONS_FILE, empty = off).
++    const std::string sessions_file = EnvString("EDEN_ROOM_SESSIONS_FILE");
++    bool sessions_file_failed{false}; ///< Warned once that sessions_file can't be written
++
++    /// A visit that ends within this time without a game, a game packet or a chat message is a
++    /// short check: a tool that looks whether the room is up, some every few minutes. They are
++    /// counted instead of logged and recorded one by one.
++    static constexpr auto ShortVisit = std::chrono::seconds(3);
++    u32 short_checks{0};                               ///< Since day_start
++    std::chrono::system_clock::time_point day_start{}; ///< Local midnight, or the room's start
++    std::chrono::system_clock::time_point next_day{};  ///< The next local midnight
++
++    struct RelayBudget {
++        std::chrono::steady_clock::time_point window_start{};
++        u64 bytes{0};
++    };
++    std::unordered_map<ENetPeer*, RelayBudget> relay_budget; ///< Room thread only
++
++    /// Last join attempt per IPv4 address (room thread only), for join rate limiting.
++    std::unordered_map<u32, std::chrono::steady_clock::time_point> last_join_attempt;
++    static constexpr auto JoinRateLimit = std::chrono::seconds(1);
++    static constexpr auto JoinRateLimitPruneAge = std::chrono::minutes(10);
++
++    /// What the room can see of a member's game packets on their way to it. Eden clients send
++    /// everything reliably on one ENet channel, so when a datagram from a member is lost, ENet
++    /// holds everything the member sends after it until the client resends it: one RTO, about
++    /// 50 ms on a short route and 250 ms across the Pacific. The room sees that hold (and so the
++    /// member's uplink loss) in the channel's queue of held commands. A gap between a member's
++    /// game packets with no hold in it means the member sent nothing: their PC or emulation
++    /// stalled. Loss on the room's own unreliable packets to a member is invisible to the room:
++    /// nothing acknowledges them.
++    static constexpr auto HoldMinimum = std::chrono::milliseconds(10);
++    static constexpr auto GapMinimum = std::chrono::milliseconds(100);
++    static constexpr auto GapMaximum = std::chrono::seconds(5); ///< Longer: idle, not a stall
++    static constexpr auto BurstSpacing = std::chrono::milliseconds(2);
++    struct UplinkStats {
++        u64 packets{};     ///< Game (proxy) packets relayed
++        u32 holds{};       ///< Times the member's stream was held for a resend
++        u64 hold_ms{};     ///< Time held
++        u32 hold_max_ms{}; ///< Longest hold
++        u32 gaps{};        ///< Gaps between game packets of GapMinimum to GapMaximum
++        u32 gaps_unheld{}; ///< Gaps with no hold in them: the member sent nothing
++        u32 gap_max_ms{};  ///< Longest gap
++        u32 burst_max{};   ///< Most game packets in a row less than BurstSpacing apart
++
++        std::string Describe() const {
++            return std::format("game_pkts {} up_holds {} ({}ms, max {}ms) gaps {} (max {}ms, "
++                               "{} unheld) burst_max {}",
++                               packets, holds, hold_ms, hold_max_ms, gaps, gap_max_ms,
++                               gaps_unheld, burst_max);
++        }
++
++        /// Fewer game packets than this in a session: the member never really played (a lobby
++        /// probe, or a game's network scan).
++        static constexpr u64 PlayedMinimum = 100;
++
++        /// How the member's connection to the room felt, from its holds (above) over a session
++        /// of `secs` seconds: laggy when it was held 1% of the time or 3 times a minute, lag
++        /// spikes when held once a minute or once for half a second, good otherwise. Set from
++        /// the STAT lines of a public room's real sessions. Gaps are left out: they are the
++        /// member's PC or game, not the connection. Empty when there is too little to go on.
++        std::string_view Rating(s64 secs) const {
++            if (packets < PlayedMinimum || secs < 60) {
++                return {};
++            }
++            const double per_minute = holds * 60.0 / static_cast<double>(secs);
++            const double held_share = static_cast<double>(hold_ms) / (secs * 1000.0);
++            if (held_share >= 0.01 || per_minute >= 3.0) {
++                return "laggy connection";
++            }
++            if (per_minute >= 1.0 || hold_max_ms >= 500) {
++                return "some lag spikes";
++            }
++            return "connection good";
++        }
++    };
++
++    /// Per member: STAT's figures, and what DIAG reports. ENet resets a peer (RTT back to
++    /// 500 ms) before it reports the disconnect, so RTT is kept from the join and from DIAG
++    /// samples. Room thread only.
++    struct PeerSnapshot {
++        u32 join_rtt{500};
++        u32 last_rtt{500};
++        u32 peak_rtt{500};
++        std::chrono::steady_clock::time_point join_time{};
++        std::string ip;
++        std::string nickname;
++        std::size_t players{};     ///< In the room after it joined, itself included
++        bool announced{false};     ///< The JOIN line is logged: this is no short check
++        bool reported_idle{false}; ///< The client said before that line that no game runs
++        std::string game; ///< The last game the member played, for the LEAVE line
++        std::chrono::system_clock::time_point joined{}; ///< Wall-clock join, for the sessions file
++        std::string ended{"left"}; ///< How the session ended: left, kicked, banned, room stopped
++        /// Time in each game reported this session, in the order first played; the current
++        /// game runs from game_since.
++        struct GameTime {
++            std::string name;
++            u64 id{}; ///< The title ID the client reported
++            s64 seconds{};
++        };
++        std::vector<GameTime> games;
++        std::string current_game;
++        u64 current_game_id{};
++        std::chrono::steady_clock::time_point game_since{};
++
++        /// Adds the time since game_since to the current game, then switches to `name`.
++        void SwitchGame(const std::string& name, u64 id,
++                        std::chrono::steady_clock::time_point now) {
++            if (!current_game.empty()) {
++                const s64 secs =
++                    std::chrono::duration_cast<std::chrono::seconds>(now - game_since).count();
++                const auto entry = std::find_if(games.begin(), games.end(), [this](const auto& g) {
++                    return g.name == current_game && g.id == current_game_id;
++                });
++                if (entry != games.end()) {
++                    entry->seconds += secs;
++                } else {
++                    games.push_back({current_game, current_game_id, secs});
++                }
++            }
++            current_game = name;
++            current_game_id = id;
++            game_since = now;
++        }
++
++        UplinkStats session; ///< Since the join, for STAT
++        UplinkStats window;  ///< Since the last DIAG report
++        std::optional<std::chrono::steady_clock::time_point> hold_start;
++        bool held_since_packet{false};
++        std::optional<std::chrono::steady_clock::time_point> last_packet;
++        u32 burst{0};
++
++        template <typename F>
++        void Record(F&& update) {
++            update(session);
++            update(window);
++        }
++    };
++    std::unordered_map<ENetPeer*, PeerSnapshot> peer_snapshots;
++
++    /// Relay counters for DIAG (room thread only).
++    struct RelayCounters {
++        u64 proxy_packets{};
++        u64 ldn_packets{};
++        u64 proxy_bytes{};
++        u64 ldn_bytes{};
++        u64 broadcast_sends{};
++        u64 drop_oversize{};
++        u64 drop_malformed{};
++        u64 drop_budget{};
++        u64 drop_unknown_ip{};
++
++        RelayCounters operator-(const RelayCounters& o) const {
++            return {proxy_packets - o.proxy_packets,     ldn_packets - o.ldn_packets,
++                    proxy_bytes - o.proxy_bytes,         ldn_bytes - o.ldn_bytes,
++                    broadcast_sends - o.broadcast_sends, drop_oversize - o.drop_oversize,
++                    drop_malformed - o.drop_malformed,   drop_budget - o.drop_budget,
++                    drop_unknown_ip - o.drop_unknown_ip};
++        }
++    };
++    RelayCounters relay_counters;      ///< Since the room opened
++    RelayCounters relay_counters_last; ///< At the previous DIAG report
++    /// Relayed packets by size: up to 512, 513-1024, 1025-1366 (one ENet datagram) and
++    /// 1367-1536 bytes (fragmented).
++    std::array<u64, 4> relay_sizes{};
++
++    std::chrono::steady_clock::time_point diag_window_start{};
++    bool diag_started = false;
++
++    // ---- The room loop (hook: Room::Create starts this one instead of StartLoop)
++
++    void StartPatchedLoop() {
++        room_thread.emplace([this](std::stop_token) {
++            StartDay();
++            while (state != State::Closed) {
++                try {
++                    RunOnce();
++                } catch (const std::exception& e) {
++                    LOG_ERROR(Network, "Room loop error: {}", e.what());
++                } catch (...) {
++                    LOG_ERROR(Network, "Room loop unknown error");
++                }
++            }
++            // Members still here when the room stops: record their sessions too.
++            for (auto& [peer, snapshot] : peer_snapshots) {
++                snapshot.ended = "room stopped";
++                RecordSession(snapshot);
++            }
++            peer_snapshots.clear();
++            LogShortChecks();
++            SendCloseMessage();
++        });
++    }
++
++    void RunOnce() {
++        // Handle everything ENet has already queued, then flush, so the packets those handlers
++        // relayed go out now instead of on the next enet_host_service call.
++        ENetEvent event;
++        bool dispatched_any = false;
++        while (enet_host_check_events(server, &event) > 0) {
++            Dispatch(event);
++            dispatched_any = true;
++        }
++        if (dispatched_any) {
++            enet_host_flush(server);
++        }
++        if (enet_host_service(server, &event, 1) > 0) {
++            Dispatch(event);
++        }
++        SampleUplinkHolds();
++        const auto now = std::chrono::steady_clock::now();
++        for (auto& [peer, snapshot] : peer_snapshots) {
++            if (now - snapshot.join_time >= ShortVisit) {
++                Announce(snapshot);
++            }
++        }
++        if (std::chrono::system_clock::now() >= next_day) {
++            LogShortChecks();
++            StartDay();
++        }
++        MaybeLogRelayDiagnostics();
++    }
++
++    void Dispatch(const ENetEvent& event) {
++        if (event.type == ENET_EVENT_TYPE_DISCONNECT) {
++            OnDisconnect(event.peer);
++        } else if (event.type == ENET_EVENT_TYPE_RECEIVE) {
++            const std::unique_ptr<ENetPacket, void (*)(ENetPacket*)> owner{
++                event.packet, [](ENetPacket* packet) { enet_packet_destroy(packet); }};
++            OnPacket(&event);
++        }
++    }
++
++    bool IsMember(const ENetPeer* peer) const {
++        std::shared_lock lock(member_mutex);
++        return std::any_of(members.begin(), members.end(),
++                           [peer](const auto& member) { return member.peer == peer; });
++    }
++
++    /// Checks that a packet holds every field Eden's handler for it reads.
++    /// @return what to log when it doesn't, otherwise null
++    static const char* Malformed(const ENetEvent* event) {
++        Packet packet;
++        packet.Append(event->packet->data, event->packet->dataLength);
++        packet.IgnoreBytes(sizeof(u8)); // Message type
++        std::string text;
++        const char* complaint = nullptr;
++        switch (event->packet->data[0]) {
++        case IdJoinRequest: { // Nickname, preferred fake IP, network version, password, token
++            IPv4Address fake_ip;
++            u32 version;
++            packet.Read(text).Read(fake_ip).Read(version).Read(text).Read(text);
++            complaint = "Malformed join request";
++            break;
++        }
++        case IdSetGameInfo: { // Name, title ID, version
++            u64 id;
++            packet.Read(text).Read(id).Read(text);
++            complaint = "Dropping malformed game info packet";
++            break;
++        }
++        case IdChatMessage:
++            packet.Read(text);
++            complaint = "Dropping malformed chat packet";
++            break;
++        case IdModKick:
++            packet.Read(text);
++            complaint = "Malformed moderation kick request";
++            break;
++        case IdModBan:
++            packet.Read(text);
++            complaint = "Malformed moderation ban request";
++            break;
++        case IdModUnban:
++            packet.Read(text);
++            complaint = "Malformed moderation unban request";
++            break;
++        default:
++            break;
++        }
++        return packet ? nullptr : complaint;
++    }
++
++    void OnPacket(const ENetEvent* event) {
++        if (event->packet->dataLength == 0) {
++            LOG_WARNING(Network, "Dropping empty room packet");
++            return;
++        }
++        const u8 type = event->packet->data[0];
++        if (const char* complaint = Malformed(event)) {
++            LOG_WARNING(Network, "{}", complaint);
++            if (type == IdJoinRequest) {
++                enet_peer_disconnect_later(event->peer, 0);
++            }
++            return;
++        }
++        // An ENet connection is not room admission: gameplay is relayed only for peers that passed
++        // the password, ban and capacity checks.
++        const bool is_member = IsMember(event->peer);
++        if (is_member && (type == IdProxyPacket || type == IdLdnPacket || type == IdChatMessage)) {
++            if (const auto it = peer_snapshots.find(event->peer); it != peer_snapshots.end()) {
++                Announce(it->second); // It takes part: no short check
++            }
++        }
++        switch (type) {
++        case IdJoinRequest:
++            // A member that joins again on its connection would be on the list twice, and one of
++            // the two would stay there after it left.
++            if (!is_member) {
++                OnJoinRequest(event);
++            }
++            break;
++        case IdProxyPacket:
++        case IdLdnPacket:
++            if (is_member) {
++                Relay(event, type == IdLdnPacket);
++            }
++            break;
++        case IdSetGameInfo:
++            HandleGameInfoPacket(event);
++            break;
++        case IdChatMessage:
++            HandleChatPacket(event);
++            break;
++        case IdModKick:
++            HandleModKickPacket(event);
++            break;
++        case IdModBan:
++            HandleModBanPacket(event);
++            break;
++        case IdModUnban:
++            HandleModUnbanPacket(event);
++            break;
++        case IdModGetBanList:
++            HandleModGetBanListPacket(event);
++            break;
++        default:
++            break;
++        }
++    }
++
++    // ---- Joining and leaving
++
++    void OnJoinRequest(const ENetEvent* event) {
++        ENetPeer* const peer = event->peer;
++        const auto now = std::chrono::steady_clock::now();
++        std::erase_if(last_join_attempt, [&](const auto& attempt) {
++            return now - attempt.second > JoinRateLimitPruneAge;
++        });
++        const auto [attempt, first] = last_join_attempt.try_emplace(peer->address.host, now);
++        if (!first && now - attempt->second < JoinRateLimit) {
++            LOG_WARNING(Network, "Rate limiting join request");
++            enet_peer_disconnect_later(peer, 0);
++            return;
++        }
++        attempt->second = now;
++
++        HandleJoinRequest(event);
++        std::string nickname;
++        std::size_t players = 0;
++        {
++            std::shared_lock lock(member_mutex);
++            players = members.size();
++            for (const auto& member : members) {
++                if (member.peer == peer) {
++                    nickname = member.nickname;
++                }
++            }
++        }
++        if (nickname.empty()) {
++            // Not admitted: release its slot once it has Eden's answer.
++            enet_peer_disconnect_later(peer, 0);
++            return;
++        }
++        TunePeer(peer);
++        std::array<char, 256> ip{};
++        enet_address_get_host_ip(&peer->address, ip.data(), ip.size() - 1);
++        PeerSnapshot& snapshot = peer_snapshots[peer];
++        snapshot = {};
++        snapshot.join_rtt = snapshot.last_rtt = snapshot.peak_rtt = peer->roundTripTime;
++        snapshot.join_time = now;
++        snapshot.joined = std::chrono::system_clock::now();
++        snapshot.ip = ip.data();
++        snapshot.nickname = nickname;
++        snapshot.players = players;
++        enet_host_flush(server);
++    }
++
++    /// Logs that a member joined, once it is clear that this is no short check.
++    void Announce(PeerSnapshot& snapshot) {
++        if (snapshot.announced) {
++            return;
++        }
++        snapshot.announced = true;
++        LOG_INFO(Network, "JOIN {} joined  {}/{} · {}ms · {}", snapshot.nickname,
++                 snapshot.players, room_information.member_slots, snapshot.join_rtt,
++                 snapshot.ip);
++        if (snapshot.reported_idle) {
++            LOG_INFO(Network, "GAME {} is not playing", snapshot.nickname);
++        }
++    }
++
++    void OnDisconnect(ENetPeer* peer) {
++        relay_budget.erase(peer);
++        std::string left; // The LEAVE line, without the number of members
++        // A kicked or banned member is already off the member list, but its snapshot remains.
++        if (const auto it = peer_snapshots.find(peer); it != peer_snapshots.end()) {
++            PeerSnapshot& snapshot = it->second;
++            if (IsMember(peer) && snapshot.announced) {
++                LogSessionStats(peer, snapshot.ip, snapshot.nickname);
++                left = std::format("{} left{}", snapshot.nickname, LeaveSummary(peer));
++            }
++            RecordSession(snapshot);
++            peer_snapshots.erase(it);
++        }
++        HandleClientDisconnection(peer);
++        if (!left.empty()) {
++            LOG_INFO(Network, "LEAVE {}  {}/{}", left, members.size(),
++                     room_information.member_slots);
++        }
++    }
++
++    void LogShortChecks() {
++        if (short_checks > 0) {
++            char day[32]{};
++            const std::tm local = LocalTime(day_start);
++            std::strftime(day, sizeof(day), "%a %d %b %Y", &local);
++            LOG_INFO(Network, "{} short check{} on {} (visits under {} seconds without a game)",
++                     short_checks, short_checks == 1 ? "" : "s", day, ShortVisit.count());
++        }
++        short_checks = 0;
++    }
++
++    /// Notes in the sessions file that the room is on today: at its start and at every local
++    /// midnight, so that a day without sessions can be told from a day the room was off.
++    void StartDay() {
++        day_start = std::chrono::system_clock::now();
++        std::tm midnight = LocalTime(day_start);
++        midnight.tm_mday += 1;
++        midnight.tm_hour = midnight.tm_min = midnight.tm_sec = 0;
++        midnight.tm_isdst = -1;
++        next_day = std::chrono::system_clock::from_time_t(std::mktime(&midnight));
++        if (next_day <= day_start) { // A clock change skips this midnight
++            next_day = day_start + std::chrono::hours(24);
++        }
++        WriteSessionsLine(std::format("{{\"on\":{}}}", JsonTime(day_start)));
++    }
++
++    /// Hook in SendStatusMessage, which holds member_mutex: logs the message as room activity.
++    /// @return false to let Eden log it
++    bool LogStatus(StatusMessageTypes type, const std::string& nickname, const std::string& ip) {
++        const auto ended = [&](const char* how) {
++            for (auto& [peer, snapshot] : peer_snapshots) {
++                if (snapshot.nickname == nickname) {
++                    Announce(snapshot);
++                    snapshot.ended = how;
++                }
++            }
++        };
++        switch (type) {
++        case IdMemberJoin:  // Announce logs it
++        case IdMemberLeave: // OnDisconnect logs it
++            return true;
++        case IdMemberKicked:
++            ended("kicked");
++            LOG_INFO(Network, "KICK {} was kicked  {}/{} · {}", nickname, members.size(),
++                     room_information.member_slots, ip);
++            return true;
++        case IdMemberBanned:
++            ended("banned");
++            LOG_INFO(Network, "BAN {} was banned  {}/{} · {}", nickname, members.size(),
++                     room_information.member_slots, ip);
++            return true;
++        default:
++            return false;
++        }
++    }
++
++    /// Hook in HandleGameInfoPacket, which holds member_mutex: logs the game and starts its time.
++    /// @return true, so that Eden doesn't log it too
++    bool NoteGame(const Member& member) {
++        const auto it = peer_snapshots.find(member.peer);
++        if (it == peer_snapshots.end()) {
++            return true;
++        }
++        PeerSnapshot& snapshot = it->second;
++        const GameInfo& game = member.game_info;
++        // A title the client can't name comes as "Unknown program" with no version.
++        const bool unknown = game.name == "Unknown program";
++        if (!game.name.empty()) {
++            Announce(snapshot);
++        }
++        if (game.name.empty()) {
++            snapshot.reported_idle = true;
++            if (snapshot.announced) {
++                LOG_INFO(Network, "GAME {} is not playing", member.nickname);
++            }
++        } else if (unknown) {
++            LOG_INFO(Network, "GAME {} is playing an unknown game", member.nickname);
++        } else if (game.version.empty()) {
++            LOG_INFO(Network, "GAME {} is playing {}", member.nickname, game.name);
++        } else {
++            LOG_INFO(Network, "GAME {} is playing {} ({})", member.nickname, game.name,
++                     game.version);
++        }
++        if (!game.name.empty() && !unknown) {
++            snapshot.game = game.name;
++        }
++        if (game.name != snapshot.current_game || game.id != snapshot.current_game_id) {
++            snapshot.SwitchGame(game.name, game.id, std::chrono::steady_clock::now());
++        }
++        return true;
++    }
++
++    /// Hook in HasModPermission: moderator rights only on the local network, for the lobby account
++    /// (--username) and EDEN_ROOM_MOD_USERNAME.
++    std::optional<bool> ModVerdict(const ENetPeer* client) const {
++        std::shared_lock lock(member_mutex);
++        for (const auto& member : members) {
++            if (member.peer == client) {
++                const std::string& host = room_information.host_username;
++                return IsLocalAddress(client->address) &&
++                       ((!host.empty() && member.nickname == host) ||
++                        (!mod_username.empty() && member.nickname == mod_username));
++            }
++        }
++        return false;
++    }
++
++    // ---- Relay
++
++    void TunePeer(ENetPeer* client) {
++        enet_peer_timeout(client, ENET_PEER_TIMEOUT_LIMIT, peer_timeout_min_ms,
++                          peer_timeout_max_ms);
++        enet_peer_ping_interval(client, ping_interval_ms);
++        // ENet lowers a peer's packet throttle when its RTT rises. The throttle scales the
++        // reliable send window (bytes in flight) and, below its maximum, drops unreliable packets
++        // at random, game packets included. A deceleration of 0 keeps it at its maximum. ENet sends
++        // the setting to the client too, which applies it to its own peer for the room, so the
++        // client's reliable uplink window does not shrink either.
++        enet_peer_throttle_configure(client, 1000, ENET_PEER_PACKET_THROTTLE_ACCELERATION, 0);
++    }
++
++    bool AcceptRelayPacket(const ENetEvent* event, std::size_t header_size, const char* kind) {
++        const std::size_t size = event->packet->dataLength;
++        if (size < header_size) {
++            ++relay_counters.drop_malformed;
++            LOG_WARNING(Network, "Dropping malformed {} packet ({} bytes)", kind, size);
++            return false;
++        }
++        if (size > MaxRelayPayloadSize) {
++            ++relay_counters.drop_oversize;
++            LOG_WARNING(Network, "Dropping oversized {} packet ({} bytes)", kind, size);
++            return false;
++        }
++        if (relay_budget_bytes != 0) {
++            const auto now = std::chrono::steady_clock::now();
++            auto& budget = relay_budget[event->peer];
++            if (now - budget.window_start >= std::chrono::seconds(1)) {
++                budget.window_start = now;
++                budget.bytes = 0;
++            }
++            budget.bytes += size;
++            if (budget.bytes > relay_budget_bytes) {
++                if (budget.bytes - size <= relay_budget_bytes) {
++                    LOG_WARNING(Network, "Relay budget exceeded, dropping {} packets for up to 1s",
++                                kind);
++                }
++                ++relay_counters.drop_budget;
++                return false;
++            }
++        }
++        return true;
++    }
++
++    bool SendToOthers(ENetPeer* sender, ENetPacket* packet) {
++        bool sent_packet = false;
++        for (const auto& member : members) {
++            if (member.peer != sender) {
++                sent_packet = true;
++                enet_peer_send(member.peer, 0, packet);
++            }
++        }
++        return sent_packet;
++    }
++
++    void CountRelayed(u64& packets, u64& bytes, std::size_t size) {
++        ++packets;
++        bytes += size;
++        ++relay_sizes[size <= 512 ? 0 : size <= 1024 ? 1 : size <= 1366 ? 2 : 3];
++    }
++
++    /// Relays a proxy (game data) or LDN (session control) packet, in place of Eden's
++    /// HandleProxyPacket and HandleLdnPacket.
++    void Relay(const ENetEvent* event, bool ldn) {
++        // Proxy: message type; domain, IP and port of both ends; protocol; broadcast flag.
++        // LDN: message type, LAN packet type, local IP, remote IP, broadcast flag.
++        constexpr std::size_t Endpoint = sizeof(u8) + sizeof(IPv4Address) + sizeof(u16);
++        constexpr std::size_t ProxyHeader = sizeof(u8) + 2 * Endpoint + sizeof(u8) + sizeof(u8);
++        constexpr std::size_t LdnHeader = 2 * sizeof(u8) + 2 * sizeof(IPv4Address) + sizeof(u8);
++        if (!AcceptRelayPacket(event, ldn ? LdnHeader : ProxyHeader, ldn ? "LDN" : "proxy")) {
++            return;
++        }
++        const std::size_t size = event->packet->dataLength;
++        Packet packet;
++        packet.Append(event->packet->data, size);
++        IPv4Address target;
++        u8 protocol = 0;
++        bool broadcast = false;
++        if (ldn) {
++            packet.IgnoreBytes(2 * sizeof(u8) + sizeof(IPv4Address));
++            packet.Read(target).Read(broadcast);
++            CountRelayed(relay_counters.ldn_packets, relay_counters.ldn_bytes, size);
++        } else {
++            packet.IgnoreBytes(sizeof(u8) + Endpoint + sizeof(u8));
++            packet.Read(target);
++            packet.IgnoreBytes(sizeof(u16));
++            packet.Read(protocol).Read(broadcast);
++            CountRelayed(relay_counters.proxy_packets, relay_counters.proxy_bytes, size);
++            NoteGamePacket(event->peer);
++        }
++
++        // Game data is UDP and takes the relay mode. The rest goes reliably in every mode: a TCP
++        // stream breaks if any of it is lost or reordered, and clients send the LDN messages that
++        // set up a session (Connect, ScanResp, SyncNetwork) once and never retry them.
++        const bool reliable = ldn || protocol == static_cast<u8>(Protocol::TCP);
++        ENetPacket* const out = enet_packet_create(
++            event->packet->data, size,
++            reliable ? static_cast<enet_uint32>(ENET_PACKET_FLAG_RELIABLE) : relay_mode.flags);
++        bool sent = false;
++        {
++            std::shared_lock lock(member_mutex);
++            const auto member =
++                std::find_if(members.begin(), members.end(),
++                             [&target](const Member& entry) { return entry.fake_ip == target; });
++            if (broadcast) {
++                sent = SendToOthers(event->peer, out);
++                relay_counters.broadcast_sends += sent ? members.size() - 1 : 0;
++            } else if (member != members.end()) {
++                sent = enet_peer_send(member->peer, 0, out) == 0;
++            } else if (unknown_ip_broadcast) {
++                sent = SendToOthers(event->peer, out);
++            } else {
++                ++relay_counters.drop_unknown_ip;
++            }
++        }
++        if (!sent) {
++            enet_packet_destroy(out);
++        }
++        enet_host_flush(server);
++    }
++
++    // ---- Measurements, STAT, LEAVE summary, sessions file and DIAG
++
++    void NoteGamePacket(ENetPeer* client) {
++        const auto it = peer_snapshots.find(client);
++        if (it == peer_snapshots.end()) {
++            return;
++        }
++        PeerSnapshot& snapshot = it->second;
++        const auto now = std::chrono::steady_clock::now();
++        if (snapshot.last_packet) {
++            const auto gap = now - *snapshot.last_packet;
++            if (gap >= GapMinimum && gap <= GapMaximum) {
++                const bool held = snapshot.held_since_packet;
++                snapshot.Record([&](UplinkStats& stats) {
++                    ++stats.gaps;
++                    stats.gaps_unheld += held ? 0 : 1;
++                    stats.gap_max_ms = (std::max)(stats.gap_max_ms, Milliseconds(gap));
++                });
++            }
++            snapshot.burst = gap < BurstSpacing ? snapshot.burst + 1 : 1;
++        } else {
++            snapshot.burst = 1;
++        }
++        snapshot.last_packet = now;
++        snapshot.held_since_packet = false;
++        snapshot.Record([&](UplinkStats& stats) {
++            ++stats.packets;
++            stats.burst_max = (std::max)(stats.burst_max, snapshot.burst);
++        });
++    }
++
++    void SampleUplinkHolds() {
++        if (peer_snapshots.empty()) {
++            return;
++        }
++        const auto now = std::chrono::steady_clock::now();
++        for (auto& [peer, snapshot] : peer_snapshots) {
++            if (Held(peer)) {
++                if (!snapshot.hold_start) {
++                    snapshot.hold_start = now;
++                } else if (now - *snapshot.hold_start >= HoldMinimum) {
++                    // Not a fragmented packet still arriving: the gap this hold opens is the
++                    // network's, not the member's.
++                    snapshot.held_since_packet = true;
++                }
++            } else if (snapshot.hold_start) {
++                const auto hold = now - *snapshot.hold_start;
++                snapshot.hold_start.reset();
++                if (hold >= HoldMinimum) {
++                    snapshot.Record([&](UplinkStats& stats) {
++                        ++stats.holds;
++                        stats.hold_ms += Milliseconds(hold);
++                        stats.hold_max_ms = (std::max)(stats.hold_max_ms, Milliseconds(hold));
++                    });
++                }
++            }
++        }
++    }
++
++    /// The STAT line. A member who never sent a game packet (a lobby probe, or someone idling in
++    /// the room) gets none: its figures would be the starting values.
++    void LogSessionStats(ENetPeer* client, const std::string& ip,
++                         const std::string& nickname) const {
++        const auto it = peer_snapshots.find(client);
++        if (it == peer_snapshots.end() || it->second.session.packets == 0) {
++            return;
++        }
++        const PeerSnapshot& snapshot = it->second;
++        LOG_INFO(Network,
++                 "STAT [{}] {} session join_rtt {}ms last_rtt {}ms peak_rtt {}ms {} duration {}",
++                 ip, nickname, snapshot.join_rtt, snapshot.last_rtt, snapshot.peak_rtt,
++                 snapshot.session.Describe(),
++                 FormatDuration(std::chrono::steady_clock::now() - snapshot.join_time));
++    }
++
++    /// The LEAVE line's summary of a member's session: how long, what they played, their RTT and
++    /// how their connection felt.
++    std::string LeaveSummary(ENetPeer* client) const {
++        const auto it = peer_snapshots.find(client);
++        if (it == peer_snapshots.end()) {
++            return {};
++        }
++        const PeerSnapshot& snapshot = it->second;
++        const auto length = std::chrono::steady_clock::now() - snapshot.join_time;
++        std::string summary = std::format(" after {}", FormatDuration(length));
++        if (snapshot.session.packets < UplinkStats::PlayedMinimum) {
++            return summary + ", didn't play";
++        }
++        if (!snapshot.game.empty()) {
++            summary += std::format(" · played {}", snapshot.game);
++        }
++        summary += std::format(" · ping {}ms", snapshot.last_rtt);
++        const auto rating = snapshot.session.Rating(
++            std::chrono::duration_cast<std::chrono::seconds>(length).count());
++        if (!rating.empty()) {
++            summary += std::format(" · {}", rating);
++        }
++        return summary;
++    }
++
++    /// Appends a finished session to sessions_file, or counts it as a short check.
++    void RecordSession(PeerSnapshot& snapshot) {
++        if (!snapshot.announced) {
++            ++short_checks;
++            return;
++        }
++        const auto now = std::chrono::steady_clock::now();
++        snapshot.SwitchGame({}, 0, now);
++        const s64 secs =
++            std::chrono::duration_cast<std::chrono::seconds>(now - snapshot.join_time).count();
++        const UplinkStats& stats = snapshot.session;
++
++        std::string games;
++        for (const auto& game : snapshot.games) {
++            games += std::format("{}{{\"name\":{},\"id\":\"{:016X}\",\"seconds\":{}}}",
++                                 games.empty() ? "" : ",", JsonString(game.name), game.id,
++                                 game.seconds);
++        }
++        WriteSessionsLine(std::format(
++            "{{\"name\":{},\"ip\":{},\"joined\":{},\"left\":{},\"seconds\":{},\"ended\":{},"
++            "\"played\":{},\"games\":[{}],\"ping_ms\":{},\"peak_ping_ms\":{},\"rating\":{},"
++            "\"game_packets\":{},\"holds\":{},\"held_ms\":{},\"longest_hold_ms\":{},\"gaps\":{},"
++            "\"longest_gap_ms\":{}}}",
++            JsonString(snapshot.nickname), JsonString(snapshot.ip), JsonTime(snapshot.joined),
++            JsonTime(std::chrono::system_clock::now()), secs, JsonString(snapshot.ended),
++            stats.packets >= UplinkStats::PlayedMinimum ? "true" : "false", games,
++            snapshot.last_rtt, snapshot.peak_rtt, JsonString(stats.Rating(secs)), stats.packets,
++            stats.holds, stats.hold_ms, stats.hold_max_ms, stats.gaps, stats.gap_max_ms));
++    }
++
++    /// Appends a line to sessions_file, if it is set.
++    void WriteSessionsLine(const std::string& line) {
++        if (sessions_file.empty()) {
++            return;
++        }
++        std::ofstream out(sessions_file, std::ios::app | std::ios::binary);
++        out << line << '\n';
++        out.flush();
++        if (!out && !sessions_file_failed) {
++            sessions_file_failed = true;
++            LOG_WARNING(Network, "Can't write the sessions file {}", sessions_file);
++        }
++    }
++
++    /// Logs a DIAG report every diag_interval_sec seconds, if enabled.
++    void MaybeLogRelayDiagnostics() {
++        if (diag_interval_sec == 0) {
++            return;
++        }
++        const bool reliable_mode = (relay_mode.flags & ENET_PACKET_FLAG_RELIABLE) != 0;
++        const auto now = std::chrono::steady_clock::now();
++        if (!diag_started) {
++            diag_started = true;
++            diag_window_start = now;
++            LOG_INFO(Network,
++                     "DIAG boot mode={} ldn=reliable unknown_ip={} timeout_ms={}/{} ping_ms={} "
++                     "diag_interval_s={} budget_kbps={} "
++                     "(the room sees members' packets on their way to it, not the game, and in "
++                     "unreliable modes not the loss of its own packets to members)",
++                     relay_mode.name, unknown_ip_broadcast ? "broadcast" : "drop",
++                     peer_timeout_min_ms, peer_timeout_max_ms, ping_interval_ms, diag_interval_sec,
++                     relay_budget_bytes / 1024);
++        }
++        if (now - diag_window_start < std::chrono::seconds(diag_interval_sec)) {
++            return;
++        }
++        diag_window_start = now;
++
++        const RelayCounters& total = relay_counters;
++        const RelayCounters window = total - relay_counters_last;
++        relay_counters_last = total;
++        const bool game_active = window.proxy_packets > 0;
++
++        // Sample every member's RTT for this report and for its STAT line, and collect what each
++        // member's stream to the room did in this window.
++        u32 members_n = 0;
++        u32 rtt_min = 0;
++        u32 rtt_max = 0;
++        u64 rtt_sum = 0;
++        u32 rtt_var_max = 0;
++        UplinkStats all{};
++        const PeerSnapshot* most_held = nullptr;
++        const PeerSnapshot* most_unheld = nullptr;
++        std::vector<std::string> member_lines;
++        {
++            std::shared_lock lock(member_mutex);
++            members_n = static_cast<u32>(members.size());
++            for (const auto& member : members) {
++                const u32 rtt = member.peer->roundTripTime;
++                rtt_min = &member == &members.front() ? rtt : (std::min)(rtt_min, rtt);
++                rtt_max = (std::max)(rtt_max, rtt);
++                rtt_sum += rtt;
++                rtt_var_max = (std::max)(rtt_var_max, member.peer->roundTripTimeVariance);
++
++                const auto it = peer_snapshots.find(member.peer);
++                if (it == peer_snapshots.end()) {
++                    continue;
++                }
++                auto& snapshot = it->second;
++                snapshot.last_rtt = rtt;
++                snapshot.peak_rtt = (std::max)(snapshot.peak_rtt, rtt);
++                const UplinkStats& stats = snapshot.window;
++                all.holds += stats.holds;
++                all.hold_ms += stats.hold_ms;
++                all.gaps += stats.gaps;
++                all.gaps_unheld += stats.gaps_unheld;
++                if (stats.holds > 0 && (!most_held || stats.hold_ms > most_held->window.hold_ms)) {
++                    most_held = &snapshot;
++                }
++                if (stats.gaps_unheld > 0 &&
++                    (!most_unheld || stats.gaps_unheld > most_unheld->window.gaps_unheld)) {
++                    most_unheld = &snapshot;
++                }
++                if (game_active) {
++                    // ENet's loss figure is the share of the room's sends it had to resend. In the
++                    // unreliable modes only pings and control messages are resent, so it says
++                    // nothing about game packets.
++                    const std::string resend =
++                        reliable_mode
++                            ? std::format(" resend {:.2f}%", LossPercent(member.peer->packetLoss))
++                            : std::string{};
++                    member_lines.push_back(std::format(
++                        "DIAG member [{}] {} rtt {}ms var {}ms {}{}", snapshot.ip,
++                        snapshot.nickname, rtt, member.peer->roundTripTimeVariance,
++                        stats.Describe(), resend));
++                }
++            }
++        }
++        const u32 rtt_avg = members_n > 0 ? static_cast<u32>(rtt_sum / members_n) : 0;
++
++        LOG_INFO(Network,
++                 "DIAG mode={} members={} rtt_ms min/avg/max={}/{}/{} rtt_var_max={} "
++                 "up_holds={} up_hold_ms={} gaps={} gaps_unheld={} "
++                 "proxy_pkts={} ldn_pkts={} proxy_B={} ldn_B={} bcast_sends={} "
++                 "drops oversize/malformed/budget/unk_ip={}/{}/{}/{} "
++                 "sizes <=512/513-1024/1025-1366/1367-1536={}/{}/{}/{} "
++                 "since_last proxy/ldn/bcast={}/{}/{} proxy_B/ldn_B={}/{} "
++                 "drops_over/mal/bud/unk={}/{}/{}/{}",
++                 relay_mode.name, members_n, rtt_min, rtt_avg, rtt_max, rtt_var_max, all.holds,
++                 all.hold_ms, all.gaps, all.gaps_unheld, total.proxy_packets, total.ldn_packets,
++                 total.proxy_bytes, total.ldn_bytes, total.broadcast_sends, total.drop_oversize,
++                 total.drop_malformed, total.drop_budget, total.drop_unknown_ip, relay_sizes[0],
++                 relay_sizes[1], relay_sizes[2], relay_sizes[3], window.proxy_packets,
++                 window.ldn_packets, window.broadcast_sends, window.proxy_bytes, window.ldn_bytes,
++                 window.drop_oversize, window.drop_malformed, window.drop_budget,
++                 window.drop_unknown_ip);
++        for (const auto& line : member_lines) {
++            LOG_INFO(Network, "{}", line);
++        }
++
++        // Only what the numbers show: the room cannot see game state, and in the unreliable modes
++        // it cannot see its own packets to members being lost either.
++        std::vector<std::string> advice;
++        if (members_n == 0) {
++            advice.emplace_back("no members; idle");
++        } else if (!game_active) {
++            advice.emplace_back("no game packets this window; nothing to measure");
++        } else {
++            if (window.drop_oversize > 0) {
++                advice.emplace_back("oversize drops: a member sent game packets over 1536 bytes");
++            }
++            if (most_held) {
++                const UplinkStats& stats = most_held->window;
++                advice.push_back(std::format(
++                    "{}'s packets to the room were held {} times ({}ms, longest {}ms): their "
++                    "uplink is losing packets, and as Eden sends reliably each loss freezes what "
++                    "they send to everyone (wired Ethernet helps)",
++                    most_held->nickname, stats.holds, stats.hold_ms, stats.hold_max_ms));
++            }
++            if (most_unheld) {
++                const UplinkStats& stats = most_unheld->window;
++                advice.push_back(std::format(
++                    "{} sent no game packets for over {}ms {} times with no loss to explain it: "
++                    "their PC or emulation stalled (shader compiles, frame drops)",
++                    most_unheld->nickname, GapMinimum.count(), stats.gaps_unheld));
++            }
++            if (window.drop_unknown_ip > 0) {
++                advice.emplace_back("unknown-IP drops: packets to a fake IP no member has (a join "
++                                    "race or a stale target)");
++            }
++            if (reliable_mode) {
++                advice.emplace_back("reliable mode: one packet lost on the way to a member holds "
++                                    "every sender's packets to them; unsequenced avoids that");
++            }
++            if (advice.empty()) {
++                advice.push_back(std::format("no stalls the room can see (no holds, no gaps over "
++                                             "{}ms)",
++                                             GapMinimum.count()));
++            }
++            if (!reliable_mode) {
++                advice.emplace_back("the room cannot see loss on its own packets to members "
++                                    "(nothing acknowledges them) or anything in the game");
++            }
++        }
++        std::string advice_text;
++        for (const auto& line : advice) {
++            advice_text += advice_text.empty() ? line : "; " + line;
++        }
++        LOG_INFO(Network, "DIAG advice: {}", advice_text);
++
++        for (auto& [peer, snapshot] : peer_snapshots) {
++            snapshot.window = {};
++        }
++    }

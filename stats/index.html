@@ -86,7 +86,7 @@ a.p:hover { color: var(--accent); text-decoration: underline; }
 <script>
 "use strict";
 const FILES = ["data/sessions.jsonl"];
-const state = { days: 30, bots: false, rows: [], allTop: false, nets: new Map() };
+const state = { days: 30, bots: false, rows: [], on: [], allTop: false, nets: new Map() };
 try { const saved = JSON.parse(localStorage.getItem("eden-stats") || "{}");
       if ([0, 7, 30].includes(saved.days)) state.days = saved.days; state.bots = !!saved.bots; } catch (e) {}
 
@@ -146,7 +146,7 @@ function topGame(r) { return r.games.filter(g => g.name).sort((a, b) => b.second
 function gameCell(g, size) { return g ? `<span class="gn">${icon(g.id, size)}<span>${esc(gameName(g.name))}</span></span>` : ""; }
 
 async function load() {
-  const rows = [];
+  const rows = [], on = [];
   for (const file of FILES) {
     let text = "";
     try { const res = await fetch(file, { cache: "no-store" }); if (res.ok) text = await res.text(); } catch (e) {}
@@ -154,6 +154,8 @@ async function load() {
       if (!line.trim()) continue;
       try {
         const r = JSON.parse(line);
+        // The room writes when it is on: at its start and at every midnight.
+        if (r.on) { const d = new Date(r.on); if (!isNaN(d)) on.push(d); continue; }
         r.joinedAt = new Date(r.joined); r.leftAt = new Date(r.left);
         if (isNaN(r.joinedAt) || isNaN(r.leftAt) || !r.name) continue;
         r.games = Array.isArray(r.games) ? r.games : [];
@@ -167,6 +169,7 @@ async function load() {
   for (const r of rows) { if (!nets.has(r.name)) nets.set(r.name, new Set()); nets.get(r.name).add(network(r.ip)); }
   state.nets = new Map([...nets].map(([n, s]) => [n, s.size]));
   state.rows = rows;
+  state.on = on;
   render();
 }
 
@@ -177,8 +180,9 @@ function scope() {
   const first = new Map();
   for (const r of state.rows) if (visible(r) && !first.has(r.pid)) first.set(r.pid, r.joinedAt.getTime());
   const rows = state.rows.filter(r => visible(r) && r.leftAt.getTime() >= from);
-  // Days with any session at all, lobby probes included: they visit every day the room runs.
-  const recorded = new Set(state.rows.map(r => dayKey(r.joinedAt)));
+  // Days the room was on. Older records don't say so, but they hold a session for every such day:
+  // the short checks of tools that look whether the room is up, which are left out now.
+  const recorded = new Set([...state.rows.map(r => r.joinedAt), ...state.on].map(dayKey));
   return { from, to: now, rows, first, recorded };
 }
 
@@ -286,10 +290,10 @@ function perDay(sc) {
   const gap = d => !sc.recorded.has(dayKey(d));
   const fmt = d => d.toLocaleDateString("en-AU", { day: "numeric", month: "short" });
   return `<div class="card"><h2>Players per day <span>most ${max}</span></h2><div class="days">
-    ${order.map((d, i) => gap(d) ? `<div class="gap" title="${fmt(d)}: no sessions"></div>`
+    ${order.map((d, i) => gap(d) ? `<div class="gap" title="${fmt(d)}: no records"></div>`
       : `<div title="${fmt(d)}: ${counts[i]} player${counts[i] === 1 ? "" : "s"}" style="height:${(100 * counts[i] / max).toFixed(1)}%"></div>`).join("")}
     </div><div class="hours" style="margin-left:0"><span>${order.length ? fmt(order[0]) : ""}</span><span>${order.length ? fmt(order[order.length - 1]) : ""}</span></div>
-    ${order.some(gap) ? '<p class="note">Striped days have no sessions at all, not even lobby probes: the room was off, or records had not started yet.</p>' : ""}</div>`;
+    ${order.some(gap) ? '<p class="note">On striped days the room was off, or records had not started yet.</p>' : ""}</div>`;
 }
 
 function sessionRows(rows, sc, withName) {

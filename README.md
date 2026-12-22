@@ -2,7 +2,7 @@
 
 [![Build](https://github.com/Crunch41/eden-room-docker/actions/workflows/build.yml/badge.svg)](https://github.com/Crunch41/eden-room-docker/actions/workflows/build.yml)
 
-A multiplayer room for the [Eden](https://git.eden-emu.dev/eden-emu/eden) Switch emulator, in a small Docker image. It is Eden's own standalone room server, built every week from Eden's `master` with [six patches](#what-the-patches-change) for running a room on the internet: it stays listed in the public lobby, stops cleanly, refuses bad packets and uninvited peers, relays game traffic with less lag, and logs who joined, played and left.
+A multiplayer room for the [Eden](https://git.eden-emu.dev/eden-emu/eden) Switch emulator, in a small Docker image. It is Eden's own standalone room server, built every week from Eden's `master` with [four patches](#what-the-patches-change) for running a room on the internet: it stays listed in the public lobby, stops cleanly, refuses bad packets and uninvited peers, relays game traffic with less lag, and logs who joined, played and left.
 
 ```
 docker pull crunch41/eden-room-server
@@ -16,22 +16,22 @@ Each patch's file explains its change in full.
 
 1. **[Lobby web service in the static build](https://github.com/Crunch41/eden-room-docker/blob/main/patches/001-build-the-static-room-with-the-lobby-web-service.patch).** Upstream's lean room-only build leaves out the lobby, so the room could never be public.
 2. **[Container service](https://github.com/Crunch41/eden-room-docker/blob/main/patches/002-run-the-room-as-a-container-service.patch).** `docker stop` shuts the room down properly (ban list saved, lobby told) instead of killing it. Logs use local time, are flushed line by line, and can't deadlock when the disk is full.
-3. **[Public lobby fixes](https://github.com/Crunch41/eden-room-docker/blob/main/patches/003-fix-and-harden-the-public-lobby-announce.patch).** Since Eden's November 2026 rewrite of its web code, a room the lobby had dropped never came back. The room registers again whenever the lobby has dropped it, a broken lobby reply is reported instead of trusted, and stopping no longer crashes the room or outlasts `docker stop`.
-4. **[Packet validation and admission](https://github.com/Crunch41/eden-room-docker/blob/main/patches/004-validate-packets-and-enforce-room-admission.patch).** Malformed and oversized packets are dropped, only players who passed the password and ban checks can send game traffic, rejected clients are released at once, and joins are rate-limited. Moderator rights need a local-network address, so nobody can moderate your room by borrowing your name.
-5. **[Relay for internet play](https://github.com/Crunch41/eden-room-docker/blob/main/patches/005-relay-game-traffic-for-internet-play.patch).** Game packets go out at once and unsequenced, so one lost packet no longer freezes everyone behind it. Session setup stays reliable, timeouts suit long routes, and packets to players the room hasn't placed yet are delivered instead of dropped.
-6. **[Activity log and diagnostics](https://github.com/Crunch41/eden-room-docker/blob/main/patches/006-log-room-activity-and-transport-diagnostics.patch).** Labelled join, leave, kick, ban, chat and game lines with player counts, a one-line summary of each session with a connection rating when a player leaves, a sessions file for stats tools, and optional `DIAG` reports on lag.
-7. **[Room-open message](https://github.com/Crunch41/eden-room-docker/blob/main/patches/007-say-how-to-stop-the-room-in-the-room-open-log-line.patch).** The startup log says to stop the process to close the room, not to press Q+Enter.
+3. **[Public lobby](https://github.com/Crunch41/eden-room-docker/blob/main/patches/003-keep-the-room-listed-in-the-public-lobby.patch).** The room keeps trying every 15 seconds until the lobby takes it, for example when it starts before the network is up; Eden gives up after one try. It registers again whenever the lobby has dropped it, which stopped working in Eden's November 2026 rewrite of its web code. A broken lobby reply is reported instead of trusted, and stopping no longer crashes the room or outlasts `docker stop`.
+4. **[Packet checks, relay and log](https://github.com/Crunch41/eden-room-docker/blob/main/patches/004-check-relay-and-log-room-traffic-for-internet-play.patch).**
+   - **Packets and players.** Malformed and oversized packets are dropped, only players who passed the password and ban checks can send game traffic, a player can't join twice on one connection, rejected clients are released at once, and joins are rate-limited. Moderator rights need a local-network address, so nobody can moderate your room by borrowing your name.
+   - **Relay.** Game packets go out at once and unsequenced, so one lost packet no longer freezes everyone behind it. Session setup stays reliable, timeouts suit long routes, and packets to players the room hasn't placed yet are delivered instead of dropped.
+   - **Log.** Labelled join, leave, kick, ban, chat and game lines with player counts, a one-line summary of each session with a connection rating when a player leaves, a daily count of visits too short to matter, a sessions file for stats tools, and optional `DIAG` reports on lag.
 
 The room protocol is unchanged: one ENet channel, game data relayed byte for byte, and upstream's `network_version` check.
 
-| Patch | Upstream files |
-|---|---|
-| 001 | `CMakeLists.txt`, `src/CMakeLists.txt` |
-| 002 | `src/dedicated_room/yuzu_room.cpp`, `src/common/logging.cpp` |
-| 003 | `src/web_service/*`, `src/network/announce_multiplayer_session.cpp` |
-| 004 | `src/network/room.cpp` |
-| 005 | `src/network/room.cpp` |
-| 006 | `src/network/room.cpp`, `src/common/logging.cpp` |
+Most of the code is in files of its own in `src/room_patch/`, which the patches add. Eden's files get small edits, mostly the lines that call it:
+
+| Patch | Eden's files | Own files |
+|---|---|---|
+| 001 | `CMakeLists.txt`, `src/CMakeLists.txt` | |
+| 002 | `src/dedicated_room/yuzu_room.cpp`, `src/common/logging.cpp` | `service.inc`, `logging.inc`, `std.h` |
+| 003 | `src/dedicated_room/yuzu_room.cpp`, `src/web_service/announce_room_json.ixx`, `src/web_service/web_backend.cpp` | `lobby.inc` |
+| 004 | `src/network/room.cpp` | `room.inc` |
 
 ## Use the image
 
@@ -123,19 +123,22 @@ Eden dropped lobby tokens in November 2026, so `TOKEN` is no longer needed; a `T
 ### Logs
 
 ```
-[10:23:45] JOIN   PlayerName joined  1/16 · 172ms · 1.2.3.4
+[10:23:46] JOIN   PlayerName joined  1/16 · 172ms · 1.2.3.4
 [10:23:46] GAME   PlayerName is playing Mario Kart 8 Deluxe (3.0.3)
 [10:24:10] CHAT   PlayerName: gg
 [10:27:57] LEAVE  PlayerName left after 4m12s · played Mario Kart 8 Deluxe · ping 180ms · some lag spikes  0/16
 [10:28:01] Network <Warning> Dropping malformed LDN packet (3 bytes)
-[10:31:02] JOIN   Visitor joined  1/16 · 220ms · 5.6.7.8
-[10:31:02] LEAVE  Visitor left after 0s, didn't play  0/16
+[10:31:05] JOIN   Visitor joined  1/16 · 220ms · 5.6.7.8
+[10:31:42] LEAVE  Visitor left after 40s, didn't play  0/16
 ──────────────────── Tue 24 Nov 2026 ────────────────────
+[00:00:00] 288 short checks on Mon 23 Nov 2026 (visits under 3 seconds without a game)
 ```
 
 `docker logs` (and Unraid's log window) colour the labels and grey out visits where nobody played. A line marks each new day, since log lines only carry the time.
 
-The `LEAVE` line rates the player's connection to the room from the `up_holds` below, for sessions of a minute or more: **laggy connection** when held 1% of the time or 3 times a minute, **some lag spikes** when held once a minute or once for half a second, **connection good** otherwise. A player who sent fewer than 100 game packets "didn't play": lobby probes and games' network scans.
+Visits under 3 seconds without a game are not logged one by one: tools that check whether a public room is up make one every few minutes. They are counted, and the log says how many there were at midnight and when the room stops. The `JOIN` line therefore appears once a player has been in the room for 3 seconds, or earlier when they start a game, send a chat message or are kicked.
+
+The `LEAVE` line rates the player's connection to the room from the `up_holds` below, for sessions of a minute or more: **laggy connection** when held 1% of the time or 3 times a minute, **some lag spikes** when held once a minute or once for half a second, **connection good** otherwise. A player who sent fewer than 100 game packets "didn't play": someone who only looked in, or a game's network scan.
 
 The session log file also has a `STAT` line before each `LEAVE` of a player who sent game packets, with the raw figures:
 
@@ -159,11 +162,13 @@ The room can't see packets lost on the way *to* players, or anything inside the 
 {"name":"PlayerName","ip":"1.2.3.4","joined":"2026-11-23T02:23:45Z","left":"2026-11-23T02:27:57Z","seconds":252,"ended":"left","played":true,"games":[{"name":"Mario Kart 8 Deluxe","id":"0100152000022000","seconds":250}],"ping_ms":180,"peak_ping_ms":210,"rating":"some lag spikes","game_packets":41800,"holds":12,"held_ms":2950,"longest_hold_ms":260,"gaps":14,"longest_gap_ms":410}
 ```
 
-`ended` is `left`, `kicked`, `banned` or `room stopped` (still in the room when it stopped). Times are UTC. `rating` is empty for sessions too short to rate. Players are known only by the nickname they type.
+`ended` is `left`, `kicked`, `banned` or `room stopped` (still in the room when it stopped). Visits under 3 seconds without a game are left out. Times are UTC. `rating` is empty for sessions too short to rate. Players are known only by the nickname they type.
+
+A line like `{"on":"2026-11-23T13:00:00Z"}` notes that the room is on. There is one for every start and one for every midnight (`TZ`), so a day without players can be told from a day the room was off. Older records have no such lines, and hold the short visits instead; the stats page reads both.
 
 ### Stats page
 
-`http://<host>:8080/` is a player dashboard over the sessions file: players, hours played, the most at once and connection ratings; the most active players with their time, sessions, ping, ratings and main game; time per game; when people play (average players online by day and hour); players per day; and recent sessions. Click a player for their sessions, games, ping per session and the addresses they used. Sessions show when each player joined and left. Visits where nobody played are hidden unless **show visits that didn't play** is ticked.
+`http://<host>:8080/` is a player dashboard over the sessions file: players, hours played, the most at once and connection ratings; the most active players with their time, sessions, ping, ratings and main game; time per game; when people play (average players online by day and hour); players per day, with the days the room was off striped; and recent sessions. Click a player for their sessions, games, ping per session and the addresses they used. Sessions show when each player joined and left. Visits where nobody played are hidden unless **show visits that didn't play** is ticked.
 
 Players are known only by the nickname they type, and many keep the default (`Eden`). A name used from more than one network (the first two parts of an IPv4 address, the first three groups of an IPv6 one) is shown once per network, like `Eden · 189.45.x.x`; one person on a new network shows up twice.
 
@@ -183,11 +188,12 @@ It is served by BusyBox's `httpd`, a separate process at the lowest CPU and disk
 
 ### Troubleshooting
 
-**The room isn't in the public lobby.** Check that the start banner says `Mode: Public`; otherwise `USERNAME` or `WEB_API_URL` is missing. Then look for `WebService <Error>` lines:
+**The room isn't in the public lobby.** Check that the start banner says `Mode: Public`; otherwise `USERNAME` or `WEB_API_URL` is missing. Then look for `WebService` warnings and errors:
 
+- `Not in the lobby (…), trying again every 15 seconds` means the lobby hasn't taken the room yet. The room keeps trying, and logs `Room has been registered` when it works.
 - A single `404` followed by `Room has been registered` is normal: the lobby forgot the room (for example after a restart) and the room registered again.
 - A `404` or `422` every 15 seconds that never recovers is the November 2026 lobby bug. Pull the current image.
-- `Connection timed out` or `returned null` means the room can't reach the lobby. Check outbound HTTPS from the host.
+- `Connection timed out`, `returned null` or `The lobby did not answer in time` means the room can't reach the lobby. Check outbound HTTPS from the host.
 
 **Players can't connect.** The port must be published and forwarded as **UDP**, and `PORT` must match the published port. A host behind carrier-grade NAT can't take incoming connections at all.
 
@@ -221,14 +227,14 @@ When something goes wrong:
 
 `tests/test_room_protocol.py` runs the room over the real ENet protocol:
 
-- admission, rejection, the join rate limit and moderator rights;
+- admission, rejection, the join rate limit, a second join on one connection and moderator rights;
 - packet validation and byte-exact relay, including to unknown addresses, and the delivery flags each kind of packet gets;
-- the log labels, `STAT`, `DIAG` and the sessions file, including for a player behind a link that delays, loses and pauses their packets, and in the image the stats page (it serves the sessions file and nothing else from the volume);
-- a clean `SIGTERM` stop, also of a public room while it unregisters from a stand-in lobby that takes 25 seconds to answer, with its ban list saved;
-- lobby updates in the lobby's player format, re-registration after a 404, and requests without `Expect: 100-continue`;
+- the log labels, short checks, `STAT`, `DIAG` and the sessions file, including for a player behind a link that delays, loses and pauses their packets, and in the image the stats page (it serves the sessions file and nothing else from the volume);
+- a clean `SIGTERM` stop, also of a public room while it registers with or unregisters from a stand-in lobby that takes 25 seconds to answer, with its ban list saved;
+- lobby updates in the lobby's player format, registering again after failed first tries and after a 404, and requests without `Expect: 100-continue`;
 - with `--binary`, a room whose log file can't be written.
 
-The other tests cover the scripts: `tests/test_entrypoint.py` (exit status and signal handling), `tests/test_stats_page.py` (the stats page's script parses; needs Node.js), `tests/test_upstream.py`, `tests/test_patch_watch.py` and `tests/test_shell_scripts.py`.
+The other tests cover the scripts: `tests/test_entrypoint.py` (exit status, signal handling and the reworded room-open line), `tests/test_stats_page.py` (the stats page's script parses and tells days the room was on from days it was off; needs Node.js), `tests/test_upstream.py`, `tests/test_patch_watch.py` and `tests/test_shell_scripts.py`.
 
 ## Changing a patch
 
@@ -248,9 +254,10 @@ Each commit becomes one patch file; its subject becomes the file name. A new or 
 
 Conventions in the patches:
 
-- Every `EDEN_ROOM_*` setting is a `const` member of `RoomImpl`, in the settings block, read once when the room is created (`EnvNumber`, `EnvString`).
-- Room activity is logged as a Network Info message whose first word is a tag (`JOIN`, `LEAVE`, `KICK`, `BAN`, `CHAT`, `GAME`, `STAT`, `DIAG`); `FormatLogMessage` turns the tag into the label. A new kind of activity line needs its tag added to `ActivityTags` in `logging.cpp`, and its colour in `log_sink` in `docker-entrypoint.sh`.
-- The image's defaults live in the `Dockerfile` and `docker-entrypoint.sh`, which validates every setting before starting the room.
+- New code goes in a file in `src/room_patch/`. Eden's file includes it and calls it from as few lines as possible, marked `room_patch`, so upstream changes rarely conflict. The files are `.inc` so that Eden's build files stay as they are.
+- Every `EDEN_ROOM_*` setting is a `const` member in the settings block of `room.inc`, read once when the room is created (`EnvNumber`, `EnvString`).
+- Room activity is logged as a Network Info message whose first word is a tag (`JOIN`, `LEAVE`, `KICK`, `BAN`, `CHAT`, `GAME`, `STAT`, `DIAG`); `RoomLogLine` turns the tag into the label. A new kind of activity line needs its tag added to `ActivityTags` in `logging.inc`, and its colour in `log_sink` in `docker-entrypoint.sh`.
+- What the start script can do is not patched: `docker-entrypoint.sh` rewords Eden's room-open line, which tells you to press Q+Enter. The image's defaults live there and in the `Dockerfile`, and it validates every setting before starting the room.
 
 ## Repository layout
 

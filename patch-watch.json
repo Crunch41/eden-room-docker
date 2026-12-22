@@ -1,5 +1,5 @@
 {
-  "_comment": "Watch rules for scripts/patch-watch.py. watch_paths are the upstream files a patch edits: when upstream changes one, the build opens a 'Patch review needed' issue so the patch gets re-read, even though it still applies. busy_paths are watched files that change often; a commit touching only those counts when it also mentions one of the patch's keywords. Bump reviewed_against after re-checking a patch.",
+  "_comment": "Watch rules for scripts/patch-watch.py. watch_paths are the upstream files a patch edits or whose code it uses: when upstream changes one, the build opens a 'Patch review needed' issue so the patch gets re-read, even though it still applies. busy_paths are watched files that change often; a commit touching only those counts when it also mentions one of the patch's keywords. Bump reviewed_against after re-checking a patch.",
   "strict": false,
   "ignore_paths": [
     "src/android/**",
@@ -13,9 +13,9 @@
   "patches": [
     {
       "id": "001-build-the-static-room-with-the-lobby-web-service",
-      "purpose": "YUZU_STATIC_ROOM keeps ENABLE_WEB_SERVICE (lobby announce): src/web_service (Hydrocarbon and Jacinth come before it already) before the static-room early return",
+      "purpose": "YUZU_STATIC_ROOM keeps ENABLE_WEB_SERVICE (the lobby) and uses the OpenSSL that Eden pins, and src/CMakeLists.txt adds web_service before it returns for the static room",
       "disposition": "retain",
-      "reviewed_against": "0bba07404035b289866ffa6ea8ca4c754b4a1dd0",
+      "reviewed_against": "fee2923fab92e79547a3e7a0eeca8516b44ba0a7",
       "watch_paths": [
         "CMakeLists.txt",
         "externals/CMakeLists.txt",
@@ -33,15 +33,16 @@
         "static_room",
         "web service",
         "web_service",
-        "room"
+        "room",
+        "openssl_force_system"
       ],
       "min_keyword_hits": 2
     },
     {
       "id": "002-run-the-room-as-a-container-service",
-      "purpose": "SIGINT/SIGTERM end the room through the normal shutdown path instead of the stdin loop; --username requires its argument; log lines carry wall-clock time without source location, are flushed per line, and backend writes are serialised across threads without deadlocking on a failing backend; --version prints one plain line with the upstream commit from GIT-COMMIT (g_scm_rev)",
+      "purpose": "src/room_patch/service.inc and logging.inc: SIGINT/SIGTERM write to the room's stdin, so Eden's own loop closes it; --version prints one plain line with the upstream commit from GIT-COMMIT (g_scm_rev); log lines carry wall-clock time without source location, room activity gets a label, every line is flushed, and one message is handled at a time without deadlocking on a failing backend. docker-entrypoint.sh relies on --username=<name> and rewords the room-open line (Close with Q+Enter...)",
       "disposition": "retain",
-      "reviewed_against": "0bba07404035b289866ffa6ea8ca4c754b4a1dd0",
+      "reviewed_against": "fee2923fab92e79547a3e7a0eeca8516b44ba0a7",
       "watch_paths": [
         "src/dedicated_room/yuzu_room.cpp",
         "src/common/logging.cpp",
@@ -64,16 +65,19 @@
         "console backend",
         "log format",
         "logging",
-        "timestamp"
+        "timestamp",
+        "room is open",
+        "q+enter"
       ],
       "min_keyword_hits": 2
     },
     {
-      "id": "003-fix-and-harden-the-public-lobby-announce",
-      "purpose": "Error results carry the bare HTTP status so 404 re-registers, registration replies are validated, the announce thread catches exceptions, the lobby DELETE runs on its own thread with copies and a bounded wait, and its empty 2xx answer (no content type, no body) is a success (upstream 5274828c9 now sends players in the lobby's format, uses each request's own HTTP method and dropped JWT)",
+      "id": "003-keep-the-room-listed-in-the-public-lobby",
+      "purpose": "src/room_patch/lobby.inc wraps MakeRoomJsonBackend: registering is tried again every 15 seconds, a reply without a room ID is a failure, HTTP errors carry the bare status so 404 registers again, every request has a time limit, exceptions are caught, the ban list is saved before unregistering. In Eden's files: RoomJson's detached_tasks is its last member (Delete used destroyed members) and an empty 2xx answer to DELETE is a success",
       "disposition": "retain",
       "reviewed_against": "fee2923fab92e79547a3e7a0eeca8516b44ba0a7",
       "watch_paths": [
+        "src/dedicated_room/yuzu_room.cpp",
         "src/network/announce_multiplayer_room.ixx",
         "src/web_service/announce_room_json.cpp",
         "src/web_service/announce_room_json.ixx",
@@ -100,13 +104,15 @@
       "min_keyword_hits": 2
     },
     {
-      "id": "004-validate-packets-and-enforce-room-admission",
-      "purpose": "Empty, truncated and unparsable room packets are dropped, handler exceptions are caught, relay packets are capped at 1536 bytes and optionally budgeted per member; only admitted members may relay, rejected peers are disconnected, joins are rate limited per IP; moderator rights only for RFC 1918/loopback peers whose nickname is the lobby account (--username) or EDEN_ROOM_MOD_USERNAME",
+      "id": "004-check-relay-and-log-room-traffic-for-internet-play",
+      "purpose": "src/room_patch/room.inc, included inside RoomImpl, with its own loop and relay. Packets: empty and truncated ones are dropped, relay packets are capped at 1536 bytes and optionally budgeted, handler exceptions are caught. Admission: only members relay, a second join on a connection is ignored, rejected peers are disconnected, joins are rate limited per address, moderators only on RFC 1918/loopback addresses. Relay: EDEN_ROOM_RELAY_MODE with LDN and TCP always reliable, throttle pinned at 100%, peer timeouts and ping interval, packets to an unassigned fake IP go to every other member. Log: JOIN/LEAVE/KICK/BAN/CHAT/GAME/STAT/DIAG lines, short checks counted per day, the sessions file",
       "disposition": "retain",
       "reviewed_against": "fee2923fab92e79547a3e7a0eeca8516b44ba0a7",
       "watch_paths": [
         "src/network/room.cpp",
-        "src/network/packet.cpp"
+        "src/network/packet.cpp",
+        "src/network/room_member.cpp",
+        "src/network/room_member.ixx"
       ],
       "busy_paths": [
         "src/network/room.cpp"
@@ -125,24 +131,7 @@
         "mod permission",
         "host_username",
         "kick",
-        "ban"
-      ],
-      "min_keyword_hits": 2
-    },
-    {
-      "id": "005-relay-game-traffic-for-internet-play",
-      "purpose": "Drain queued ENet events then flush; shared locks for relays; member count read under the lock; static nickname regex; EDEN_ROOM_RELAY_MODE for UDP game packets with LDN and TCP proxy packets always reliable; throttle pinned at 100%; tunable peer timeouts and ping interval; packets to an unassigned fake IP are sent to every other member (EDEN_ROOM_UNKNOWN_IP_FALLBACK=drop restores upstream)",
-      "disposition": "retain",
-      "reviewed_against": "0bba07404035b289866ffa6ea8ca4c754b4a1dd0",
-      "watch_paths": [
-        "src/network/room.cpp",
-        "src/network/room_member.cpp",
-        "src/network/room_member.ixx"
-      ],
-      "busy_paths": [
-        "src/network/room.cpp"
-      ],
-      "watch_keywords": [
+        "ban",
         "flush",
         "latency",
         "member_mutex",
@@ -157,26 +146,8 @@
         "unknown ip",
         "fake ip",
         "broadcast",
-        "proxy packet"
-      ],
-      "min_keyword_hits": 2
-    },
-    {
-      "id": "006-log-room-activity-and-transport-diagnostics",
-      "purpose": "Room activity tagged JOIN/LEAVE/KICK/BAN/CHAT/GAME/STAT/DIAG and shown as labels; player counts; a LEAVE summary with a connection rating; the sessions file; per-member uplink holds, gaps and bursts in STAT and the optional DIAG reports",
-      "disposition": "retain",
-      "reviewed_against": "0bba07404035b289866ffa6ea8ca4c754b4a1dd0",
-      "watch_paths": [
-        "src/common/logging.cpp",
-        "src/network/room.cpp"
-      ],
-      "busy_paths": [
-        "src/common/logging.cpp",
-        "src/network/room.cpp"
-      ],
-      "watch_keywords": [
+        "proxy packet",
         "log format",
-        "logging",
         "statistics",
         "rtt",
         "enet",
@@ -185,23 +156,6 @@
         "game info"
       ],
       "min_keyword_hits": 2
-    },
-    {
-      "id": "007-say-how-to-stop-the-room-in-the-room-open-log-line",
-      "purpose": "The room-open log line says to stop the process (002's SIGINT/SIGTERM shutdown) instead of Q+Enter; kept apart from 002 because upstream builds the announce session on the next line",
-      "disposition": "retain",
-      "reviewed_against": "1cd2ecd562c5679c3220129259b64d3f38b862cf",
-      "watch_paths": [
-        "src/dedicated_room/yuzu_room.cpp"
-      ],
-      "busy_paths": [],
-      "watch_keywords": [
-        "dedicated room",
-        "room is open",
-        "announce",
-        "q+enter"
-      ],
-      "min_keyword_hits": 1
     }
   ]
 }

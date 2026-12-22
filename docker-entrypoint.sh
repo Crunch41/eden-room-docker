@@ -55,7 +55,9 @@ export EDEN_ROOM_RELAY_BUDGET_KBPS
 EDEN_ROOM_DIAG_INTERVAL_SEC="${EDEN_ROOM_DIAG_INTERVAL_SEC:-0}"
 export EDEN_ROOM_DIAG_INTERVAL_SEC
 # One JSON line per finished session (who, when, how long, which games, ping and
-# connection), for stats tools. Kept across restarts; never trimmed.
+# connection), for stats tools, and one {"on": ...} line at the start and at every
+# midnight, so days without players still show that the room was on. Visits under
+# 3 seconds without a game are left out. Kept across restarts; never trimmed.
 EDEN_ROOM_SESSIONS_FILE="${EDEN_ROOM_SESSIONS_FILE:-${LOG_DIR}/sessions.jsonl}"
 export EDEN_ROOM_SESSIONS_FILE
 # TCP port of the stats page (player dashboard over the sessions file); 0 = off.
@@ -230,7 +232,8 @@ if [ -n "$PASSWORD" ]; then
 fi
 
 if [ -n "$PUBLIC" ]; then
-    CMD+=("--username" "$USERNAME" \
+    # Eden's --username takes its value only after a "=".
+    CMD+=("--username=$USERNAME" \
           "--web-api-url" "$WEB_API_URL")
 fi
 
@@ -256,7 +259,8 @@ trap cleanup SIGTERM SIGINT SIGHUP
 
 # Writes the room's output to the session log as it is, and to the container log
 # (docker logs, Unraid's log window) in colour. Both get a line when the day
-# changes, since log lines only carry the time. The container log leaves out
+# changes, since log lines only carry the time, and both say how to stop the room
+# here, where nobody can press Q+Enter. The container log leaves out
 # STAT lines unless DIAG reports are on: they are for chasing lag, and the LEAVE
 # line already rates the connection. NO_COLOR turns the colour off.
 log_sink() {
@@ -272,6 +276,7 @@ log_sink() {
     exec 3>> "$1"
     printf -v day '%(%Y-%m-%d)T' -1
     while IFS= read -r line || [ -n "$line" ]; do
+        line=${line/Close with Q+Enter.../Stop the process to close it cleanly.}
         printf -v today '%(%Y-%m-%d)T' -1
         if [ "$today" != "$day" ]; then
             day=$today
