@@ -8,8 +8,9 @@
 # is the version upstream pins in cpmfile.json, built from source: upstream needs
 # OpenSSL 4 and Boost 1.87 or newer, newer than Ubuntu 24.04's. Needs CMake
 # (upstream's minimum or newer), Ninja, patch, Perl (for OpenSSL) and a compiler with
-# C++20 module support (Clang 19+ or GCC 16+, which upstream checks); set CC and
-# CXX to pick it. Uses ccache when it is installed.
+# C++20 module support; set CC and CXX to pick it. CI uses Clang 21: upstream lets
+# Clang 19 and 20 through, but they fail on its modules. GCC 16 or newer passes
+# upstream's check too, and is not tested here. Uses ccache when it is installed.
 set -euo pipefail
 
 src="$(cd "$1" && pwd)"

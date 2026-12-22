@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Tests for scripts/upstream.py (no network)."""
 
+import contextlib
 import datetime as dt
 import importlib.util
+import io
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -91,6 +94,89 @@ class Versions(unittest.TestCase):
             upstream.releases, upstream.ls_remote = original
 
 
+class Hold(unittest.TestCase):
+    """"major" in upstream.json keeps a newer major version from being built."""
+
+    def resolve(self, tags, **cfg):
+        listed = [{"tag_name": tag, "published_at": "2026-10-10T00:00:00Z"} for tag in tags]
+        cfg = {"repository": "o/r", "url": "https://example.invalid/o/r.git", "track": "release",
+               "prereleases": False, "forge": "https://github.com", **cfg}
+        original = upstream.releases, upstream.ls_remote
+        upstream.releases, upstream.ls_remote = (lambda _: listed), (lambda url, ref: "e" * 40)
+        try:
+            return upstream.resolve(cfg)
+        finally:
+            upstream.releases, upstream.ls_remote = original
+
+    def test_a_newer_major_is_held_and_named(self):
+        got = self.resolve(["v5.0.1.4000", "v5.0.0.3999", "v4.0.21.3100", "v4.0.20.3014"], major=4)
+        self.assertEqual((got["ref"], got["held"]), ("v4.0.21.3100", "v5.0.1.4000"))
+
+    def test_nothing_is_held_without_a_newer_major(self):
+        got = self.resolve(["v4.0.21.3100", "v4.0.20.3014"], major=4)
+        self.assertEqual((got["ref"], got["held"]), ("v4.0.21.3100", ""))
+
+    def test_raising_major_releases_the_hold(self):
+        got = self.resolve(["v5.0.1.4000", "v4.0.21.3100"], major=5)
+        self.assertEqual((got["ref"], got["held"]), ("v5.0.1.4000", ""))
+
+    def test_without_major_the_newest_wins(self):
+        got = self.resolve(["v5.0.1.4000", "v4.0.21.3100"])
+        self.assertEqual((got["ref"], got["held"]), ("v5.0.1.4000", ""))
+
+    def test_no_release_at_the_held_major_fails(self):
+        with self.assertRaises(SystemExit):
+            self.resolve(["v5.0.1.4000"], major=4)
+
+
+class Retry(unittest.TestCase):
+    def setUp(self):
+        self.waits, upstream.RETRY_WAITS = upstream.RETRY_WAITS, (0, 0, 0)
+
+    def tearDown(self):
+        upstream.RETRY_WAITS = self.waits
+
+    def attempts(self, error, failures):
+        calls = []
+
+        def action():
+            calls.append(1)
+            if len(calls) <= failures:
+                raise error
+            return "done"
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                return upstream.retry(action, "test"), len(calls)
+            except type(error):
+                return "failed", len(calls)
+
+    def test_tries_again_after_a_refused_request(self):
+        refused = subprocess.CalledProcessError(128, ["git", "ls-remote"])
+        self.assertEqual(self.attempts(refused, 2), ("done", 3))
+
+    def test_gives_up_after_the_last_wait(self):
+        self.assertEqual(self.attempts(OSError("connection reset"), 9), ("failed", 4))
+
+    def test_not_found_and_a_missing_program_fail_at_once(self):
+        missing = upstream.urllib.error.HTTPError("https://example.invalid", 404, "Not Found", None, None)
+        self.assertEqual(self.attempts(missing, 9), ("failed", 1))
+        self.assertEqual(self.attempts(FileNotFoundError("docker"), 9), ("failed", 1))
+
+
+class Source(unittest.TestCase):
+    def test_files_that_never_change_the_image(self):
+        for path in ("README.md", "docs/a.png", "LICENSE", "LICENSE.txt", "patch-watch.json", "integrations/x/y.php",
+                     "scripts/issue.sh", "scripts/patch-watch.py", "scripts/retry.sh", "scripts/shared.sha256",
+                     "tests/test_upstream.py", "tests/test_shell_scripts.py"):
+            self.assertTrue(upstream.IGNORED.search(path), path)
+
+    def test_files_that_may(self):
+        for path in ("Dockerfile", "patches/001-x.patch", "scripts/upstream.py", "scripts/patches.sh", "upstream.json",
+                     ".github/workflows/build.yml", "tests/test_start_script.sh", "src/LICENSE.txt"):
+            self.assertFalse(upstream.IGNORED.search(path), path)
+
+
 class Releases(unittest.TestCase):
     def test_reads_pages_until_a_short_page(self):
         calls = []
@@ -113,7 +199,7 @@ class Resolve(unittest.TestCase):
     def test_a_commit_ref_needs_no_network(self):
         cfg = {"repository": "o/r", "url": "https://example.invalid/o/r.git", "track": "release"}
         result = upstream.resolve(cfg, "f" * 40)
-        self.assertEqual((result["commit"], result["version"]), ("f" * 40, "f" * 10))
+        self.assertEqual((result["commit"], result["version"], result["held"]), ("f" * 40, "f" * 10, ""))
 
 
 if __name__ == "__main__":

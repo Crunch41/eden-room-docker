@@ -124,8 +124,12 @@ def test_reviewed_filter():
     print("\n[reviewed commits]")
     pathp = [{"id": "p", "watch_paths": ["src/x.go"]}]
     c = pw.Commit("e" * 40, "change x", "", ["src/x.go"])
-    check("reviewed commit is skipped", pw.evaluate(pathp, [c], reviewed={"p": {c.sha}}) == [])
-    check("other patches' reviews don't count", len(pw.evaluate(pathp, [c], reviewed={"q": {c.sha}})) == 1)
+    check("nothing left since the review", pw.evaluate(pathp, {"p": []}) == [])
+    check("a commit since the review counts", len(pw.evaluate(pathp, {"p": [c]})) == 1)
+    check("other patches' commits don't count", pw.evaluate(pathp, {"q": [c]}) == [])
+    same, other = pw.Finding("p", c, "why", ["x"]), pw.Finding("q", c, "why", ["x"])
+    check("the key ignores order", pw.findings_key([same, other]) == pw.findings_key([other, same]))
+    check("the key changes with the findings", pw.findings_key([same]) != pw.findings_key([same, other]))
 
 
 def test_ignore_paths():
@@ -216,8 +220,21 @@ def test_end_to_end():
         pw.main(["--manifest", mpath, "--old", base, "--new", head,
                  "--work-dir", os.path.join(tmp, "mirror"), "--summary-out", s_rev])
         text = read(s_rev).split("Last review per patch")[0]
-        check("reviewed commit is not flagged again", "Rework socket write notification" not in text.split("### Patches to review")[-1])
+        check("reviewed commit is not flagged again", "Rework socket write notification" not in text.split("### Patches to review")[-1].split("<details>")[0])
         check("a later commit is still flagged", "socket-patch" in text and "Handle partial socket writes" in text)
+
+        s_later = os.path.join(tmp, "s-later.md")
+        output = os.path.join(tmp, "output.txt")
+        os.environ["GITHUB_OUTPUT"] = output
+        try:
+            for name, old in (("an unchanged upstream", head), ("no previous build", "")):
+                pw.main(["--manifest", mpath, "--old", old, "--new", head, "--work-dir", os.path.join(tmp, "mirror"),
+                         "--summary-out", s_later, "--findings-out", findings])
+                check(f"an unreviewed commit stays flagged with {name}", "Handle partial socket writes" in read(findings))
+        finally:
+            del os.environ["GITHUB_OUTPUT"]
+        check("findings output is true", read(output).count("findings=true") == 2, read(output))
+        check("the findings start with their key", read(findings).startswith("<!-- key: "))
 
         manifest["patches"][0]["reviewed_against"] = head
         write_manifest(mpath, manifest)
@@ -248,6 +265,14 @@ def test_end_to_end():
                       "--work-dir", os.path.join(tmp, "mirror4"), "--summary-out", s4])
         check("unknown commit exits 0", rc == 0, f"rc={rc}")
         check("unknown commit is explained", "Could not check this range" in read(s4))
+        output = os.path.join(tmp, "output-unknown.txt")
+        os.environ["GITHUB_OUTPUT"] = output
+        try:
+            pw.main(["--manifest", mpath, "--old", "f" * 40, "--new", head, "--work-dir", os.path.join(tmp, "mirror4"),
+                     "--summary-out", s4, "--findings-out", findings])
+        finally:
+            del os.environ["GITHUB_OUTPUT"]
+        check("unknown commit doesn't count as reviewed", "findings=unknown" in read(output))
 
         s5 = os.path.join(tmp, "s5.md")
         rc = pw.main(["--manifest", mpath, "--old", head, "--new", head,

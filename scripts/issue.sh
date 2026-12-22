@@ -1,20 +1,66 @@
 #!/usr/bin/env bash
 # CI issues, one open issue per title.
-#   scripts/issue.sh open <title> <body-file>   open the issue, or comment on the open one
-#   scripts/issue.sh close <title> <comment>    close the open issue with a comment
+#   scripts/issue.sh open <title> <body-file>    open the issue, or comment on the open one
+#   scripts/issue.sh update <title> <body-file>  open the issue, or replace the open one's text;
+#                                                a changed "<!-- key: ... -->" line also adds a
+#                                                one-line comment, so new content gets noticed
+#   scripts/issue.sh once <title> <body-file>    open the issue, unless this title was ever used
+#   scripts/issue.sh close <title> <comment>     close the open issue with a comment
+#   scripts/issue.sh failed-steps                print the names of this run's failed steps
 set -euo pipefail
-action="$1" title="$2"
+action="${1:-}" title="${2:-}"
 repo="${GITHUB_REPOSITORY:?}"
-number=$(gh issue list --repo "$repo" --state open --search "\"$title\" in:title" \
-  --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty")
+
+usage() { sed -n '3,9p' "$0" >&2; exit 2; }
+run_url() { echo "${GITHUB_SERVER_URL:-https://github.com}/$repo/actions/runs/${GITHUB_RUN_ID:-}"; }
+
+# The number of the newest issue with exactly this title, or nothing.
+find_issue() {
+  gh issue list --repo "$repo" --state "$1" --search "\"$title\" in:title" \
+    --json number,title --jq "map(select(.title == \"$title\")) | .[0].number // empty"
+}
+
+# GitHub refuses issue text over 65536 characters.
+fit() {
+  local file="$1" cut
+  if [ "$(wc -c < "$file")" -gt 60000 ]; then
+    cut="$(mktemp)"
+    { head -c 60000 "$file" | iconv -c -f utf-8 -t utf-8 || true; printf '\n```\n\nCut here. The run has the rest: %s\n' "$(run_url)"; } > "$cut"
+    file="$cut"
+  fi
+  echo "$file"
+}
+
+key() { sed -n 's/^<!-- key: \(.*\) -->\r\{0,1\}$/\1/p' | head -n 1; }
+
 case "$action" in
-  open)
-    if [ -n "$number" ]; then
-      gh issue comment "$number" --repo "$repo" --body-file "$3"
-    else
-      gh issue create --repo "$repo" --title "$title" --body-file "$3"
+  open|update|once)
+    [ $# -eq 3 ] || usage
+    body="$(fit "$3")"
+    if [ "$action" = once ]; then number="$(find_issue all)"; else number="$(find_issue open)"; fi
+    if [ -z "$number" ]; then
+      gh issue create --repo "$repo" --title "$title" --body-file "$body"
+    elif [ "$action" = open ]; then
+      gh issue comment "$number" --repo "$repo" --body-file "$body"
+    elif [ "$action" = update ]; then
+      before="$(gh issue view "$number" --repo "$repo" --json body --jq .body | key)"
+      gh issue edit "$number" --repo "$repo" --body-file "$body"
+      if [ "$before" != "$(key < "$body")" ]; then
+        gh issue comment "$number" --repo "$repo" --body "The list above changed: $(run_url)"
+      fi
     fi ;;
   close)
+    [ $# -eq 3 ] || usage
+    number="$(find_issue open)"
     [ -z "$number" ] || gh issue close "$number" --repo "$repo" --comment "$3" ;;
-  *) echo "usage: issue.sh open|close <title> <body-file|comment>" >&2; exit 2 ;;
+  failed-steps)
+    # A step that has just failed can take a few seconds to show up in the API.
+    for wait in ${ISSUE_WAITS-2 5 10} ""; do
+      names="$(gh api "repos/$repo/actions/runs/${GITHUB_RUN_ID:?}/attempts/${GITHUB_RUN_ATTEMPT:-1}/jobs?per_page=100" \
+        --jq '[.jobs[].steps[]? | select(.conclusion == "failure") | .name] | join(", ")' 2>/dev/null || true)"
+      if [ -n "$names" ] || [ -z "$wait" ]; then break; fi
+      sleep "$wait"
+    done
+    echo "${names:-unknown}" ;;
+  *) usage ;;
 esac

@@ -42,16 +42,22 @@ series() {
 }
 
 fetch() {
-  local commit="$1" dir="$2" url
+  local commit="$1" dir="$2" url wait
   url="$(upstream_url)"
-  rm -rf "$dir"
-  # A blob-less clone downloads file contents only when needed, which keeps the
-  # clone small while still giving `git am -3` the blobs a 3-way merge needs.
-  if ! git clone -q --filter=blob:none --no-checkout "$url" "$dir" 2>/dev/null; then
-    git clone -q --no-checkout "$url" "$dir"
-  fi
-  git -C "$dir" -c advice.detachedHead=false checkout -q "$commit"
-  git -C "$dir" update-ref refs/patches/base HEAD
+  # Upstream's server can refuse a request now and then, so try a few times.
+  for wait in ${RETRY_WAITS-5 20 60} ""; do
+    rm -rf "$dir"
+    # A blob-less clone downloads file contents only when needed, which keeps the
+    # clone small while still giving `git am -3` the blobs a 3-way merge needs.
+    if git clone -q --filter=blob:none --no-checkout "$url" "$dir" \
+        && git -C "$dir" -c advice.detachedHead=false checkout -q "$commit"; then
+      git -C "$dir" update-ref refs/patches/base HEAD
+      return 0
+    fi
+    [[ -n "$wait" ]] || { echo "::error::Can't get $commit from $url"; return 1; }
+    echo "Getting $url failed; trying again in $wait s" >&2
+    sleep "$wait"
+  done
 }
 
 apply() {

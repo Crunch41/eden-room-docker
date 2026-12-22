@@ -2,16 +2,19 @@
 """Flag upstream commits that may make a patch unnecessary.
 
 A patch that upstream has fixed another way can keep applying cleanly, so
-"does it still apply" is not enough. This script reads the upstream commits
-between the last build and the new upstream commit and matches them against
-each patch's watch rules in patch-watch.json (watched paths and keywords).
+"does it still apply" is not enough. For each patch, this script reads the
+upstream commits between the patch's last review (`reviewed_against` in
+patch-watch.json) and the upstream commit being built, and matches them
+against the patch's watch rules (watched paths and keywords). A patch without
+`reviewed_against` is checked from the last build instead.
 
-Commits that a patch's `reviewed_against` commit already contains are skipped
-for that patch: they were checked when the patch was last reviewed.
+A finding therefore stays until the patch is reviewed, and the "Patch review
+needed" issue that lists them can close itself when none are left.
 
 Findings are advisory: they go to the step summary, as ::warning:: lines and
 to a findings file that the workflow turns into an issue, and the build
 carries on. Set "strict": true in the manifest to exit 1 on findings instead.
+The "findings" output is true, false, or unknown when upstream can't be read.
 
 Usage:
   patch-watch.py --manifest patch-watch.json --old <sha> --new <sha>
@@ -33,6 +36,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -89,7 +93,7 @@ def run_git(args: list[str], cwd: str | None = None) -> str:
 def ensure_mirror(url: str, work_dir: str) -> str:
     """Blob-less bare mirror of upstream: enough for messages and file names."""
     if os.path.isdir(os.path.join(work_dir, "objects")):
-        # An older mirror still works if it has both commits.
+        # An older mirror still works if it has the commits asked for.
         with contextlib.suppress(Skip):
             run_git(["fetch", "--quiet", "--force", "origin", "+refs/*:refs/*"], cwd=work_dir)
         return work_dir
@@ -99,6 +103,7 @@ def ensure_mirror(url: str, work_dir: str) -> str:
 
 
 def read_commits(repo: str, old: str, new: str) -> list[Commit]:
+    """The commits in `new` that `old` doesn't contain, newest first."""
     for sha in (old, new):
         try:
             run_git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=repo)
@@ -136,20 +141,27 @@ def read_commits(repo: str, old: str, new: str) -> list[Commit]:
     return [commits[s] for s in order]
 
 
-def reviewed_commits(repo: str, old: str, patches: list[dict]) -> dict[str, set[str]]:
-    """For each patch, the commits after `old` that its reviewed_against contains."""
-    reviewed: dict[str, set[str]] = {}
+def pending_commits(repo: str, patches: list[dict], old: str, new: str) -> dict[str, list[Commit]]:
+    """For each patch, the upstream commits in `new` since its last review, or
+    since the last build (`old`) when it has no review on record that the
+    mirror knows."""
+    ranges: dict[str, list[Commit]] = {}
+
+    def since(sha: str) -> list[Commit]:
+        if sha not in ranges:
+            ranges[sha] = read_commits(repo, sha, new)
+        return ranges[sha]
+
+    pending: dict[str, list[Commit]] = {}
     for patch in patches:
         ref = str(patch.get("reviewed_against") or "").strip()
-        if not ref:
-            continue
-        try:
-            sha = run_git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=repo).strip()
-            out = run_git(["rev-list", f"{old}..{sha}"], cwd=repo)
-        except Skip:
-            continue  # unknown commit: review nothing away
-        reviewed[patch.get("id") or ""] = set(out.split())
-    return reviewed
+        reviewed = ""
+        if ref:
+            with contextlib.suppress(Skip):
+                reviewed = run_git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=repo).strip()
+        start = reviewed or old
+        pending[patch.get("id") or ""] = since(start) if start else []
+    return pending
 
 
 def normalise(path: str) -> str:
@@ -185,18 +197,16 @@ def keyword_hits(text: str, keywords: list[str]) -> list[str]:
 
 def evaluate(
     patches: list[dict],
-    commits: list[Commit],
+    commits: list[Commit] | dict[str, list[Commit]],
     ignore_paths: list[str] | None = None,
-    reviewed: dict[str, set[str]] | None = None,
 ) -> list[Finding]:
     """Match upstream commits against each patch's watch rules.
 
+    commits: one list for every patch, or one list per patch id.
     ignore_paths: generated or shared files (locale bundles, API schemas, lock
     files) that most commits touch; they are never evidence on their own.
-    reviewed: per patch id, commits already covered by its last review.
     """
     ignore_paths = ignore_paths or []
-    reviewed = reviewed or {}
     findings: list[Finding] = []
     for patch in patches:
         pid = patch.get("id") or "(unnamed patch)"
@@ -208,11 +218,8 @@ def evaluate(
         # busy_paths: large shared files that most upstream commits touch. A
         # commit touching only those counts when it also matches a keyword.
         busy_paths = patch.get("busy_paths") or []
-        done = reviewed.get(pid, set())
 
-        for commit in commits:
-            if commit.sha in done:
-                continue
+        for commit in commits.get(patch.get("id") or "", []) if isinstance(commits, dict) else commits:
             hit_paths = [
                 f for f in commit.files
                 if any(path_matches(f, p) for p in watch_paths)
@@ -236,6 +243,12 @@ def md_escape(text: str) -> str:
     return text.replace("|", "\\|").replace("\r", "").strip()
 
 
+def findings_key(findings: list[Finding]) -> str:
+    """The same for the same findings, so issue.sh can tell when the list changed."""
+    pairs = sorted(f"{f.patch_id} {f.commit.sha}" for f in findings)
+    return hashlib.sha256("\n".join(pairs).encode()).hexdigest()[:16]
+
+
 def build_report(
     upstream_name: str,
     upstream_url: str,
@@ -246,23 +259,16 @@ def build_report(
     patches: list[dict],
 ) -> str:
     lines: list[str] = []
+    if findings:
+        lines.append(f"<!-- key: {findings_key(findings)} -->")
     lines.append(f"## Upstream changes: `{upstream_name}`")
     lines.append("")
-    lines.append(f"`{old[:9]}` to `{new[:9]}`, {len(commits)} commit(s), {upstream_url}")
-    lines.append("")
-
-    if not commits:
-        lines.append("No new upstream commits.")
-        return "\n".join(lines)
-
-    lines.append("### Upstream commits")
-    lines.append("")
-    lines.append("| Commit | Subject |")
-    lines.append("|---|---|")
-    for c in commits[:80]:
-        lines.append(f"| `{c.short}` | {md_escape(c.subject)} |")
-    if len(commits) > 80:
-        lines.append(f"| ... | and {len(commits) - 80} more |")
+    if not old:
+        lines.append(f"`{new[:9]}`, {upstream_url}. No previous build recorded.")
+    elif old == new:
+        lines.append(f"`{new[:9]}`, {upstream_url}. Upstream unchanged since the last build.")
+    else:
+        lines.append(f"`{old[:9]}` to `{new[:9]}`, {len(commits)} commit(s), {upstream_url}")
     lines.append("")
 
     if findings:
@@ -271,7 +277,7 @@ def build_report(
         lines.append(
             "These upstream commits touch files or topics a patch depends on. Check whether "
             "each patch is still needed, then set its `reviewed_against` in patch-watch.json "
-            "to the upstream commit you checked."
+            "to the upstream commit you checked. This issue closes itself once nothing is left."
         )
         lines.append("")
         lines.append("| Patch | Upstream commit | Why | Matched |")
@@ -285,7 +291,20 @@ def build_report(
     else:
         lines.append("### No findings")
         lines.append("")
-        lines.append("No upstream commit touched a watched path or matched enough watched keywords.")
+        lines.append("No upstream commit since the last reviews touched a watched path or matched enough "
+                     "watched keywords.")
+        lines.append("")
+
+    if commits:
+        lines.append("<details><summary>Upstream commits since the last build</summary>")
+        lines.append("")
+        lines.append("| Commit | Subject |")
+        lines.append("|---|---|")
+        for c in commits[:80]:
+            lines.append(f"| `{c.short}` | {md_escape(c.subject)} |")
+        if len(commits) > 80:
+            lines.append(f"| ... | and {len(commits) - 80} more |")
+        lines.append("</details>")
         lines.append("")
 
     live = [p for p in patches if p.get("disposition") != "drop"]
@@ -356,8 +375,8 @@ def main(argv: list[str]) -> int:
     if args.check_coverage:
         return check_coverage(manifest, args.check_coverage)
 
-    if not args.old or not args.new:
-        print("::error::--old and --new are required unless --check-coverage is used",
+    if not args.new:
+        print("::error::--new is required unless --check-coverage is used",
               file=sys.stderr)
         return 2
 
@@ -380,30 +399,27 @@ def main(argv: list[str]) -> int:
 
     patches = [p for p in manifest.get("patches", []) if applies(p)]
 
-    old, new = args.old.strip(), args.new.strip()
+    old, new = (args.old or "").strip(), args.new.strip()
     report: str
     findings: list[Finding] = []
 
-    if not old or old == new:
+    outcome = "false"
+    try:
+        mirror = ensure_mirror(url, args.work_dir)
+        commits: list[Commit] = []
+        with contextlib.suppress(Skip):  # only a table in the report
+            commits = read_commits(mirror, old, new) if old and old != new else []
+        findings = evaluate(patches, pending_commits(mirror, patches, old, new), manifest.get("ignore_paths"))
+        outcome = "true" if findings else "false"
+        report = build_report(name, url, old, new, commits, findings, patches)
+    except Skip as exc:
+        outcome = "unknown"
+        print(f"::warning::patch-watch skipped for {name}: {exc}")
         report = (
             f"## Upstream changes: `{name}`\n\n"
-            + ("No previous build recorded; nothing to compare.\n" if not old
-               else "Upstream unchanged since the last build.\n")
+            f"Could not check this range: {exc}\n\n"
+            "The build carried on. Run it again later, or check the range by hand.\n"
         )
-    else:
-        try:
-            mirror = ensure_mirror(url, args.work_dir)
-            commits = read_commits(mirror, old, new)
-            reviewed = reviewed_commits(mirror, old, patches)
-            findings = evaluate(patches, commits, manifest.get("ignore_paths"), reviewed)
-            report = build_report(name, url, old, new, commits, findings, patches)
-        except Skip as exc:
-            print(f"::warning::patch-watch skipped for {name}: {exc}")
-            report = (
-                f"## Upstream changes: `{name}`\n\n"
-                f"Could not check this range: {exc}\n\n"
-                "The build carried on. Run it again later, or check the range by hand.\n"
-            )
 
     if args.summary_out:
         try:
@@ -426,7 +442,7 @@ def main(argv: list[str]) -> int:
                 fh.write(report)
         if os.environ.get("GITHUB_OUTPUT"):
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-                fh.write(f"findings={'true' if findings else 'false'}\n")
+                fh.write(f"findings={outcome}\n")
                 fh.write(f"findings_count={len(findings)}\n")
 
     if findings and manifest.get("strict"):

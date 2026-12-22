@@ -207,7 +207,7 @@ It is served by BusyBox's `httpd`, a separate process at the lowest CPU and disk
 [`build.yml`](https://github.com/Crunch41/eden-room-docker/blob/main/.github/workflows/build.yml) runs every Monday (Sydney time), on every push to `main`, and on demand (**Actions → Build Eden Room → Run workflow**, optionally with an upstream branch, tag or commit).
 
 1. **Decide.** [`scripts/upstream.py`](https://github.com/Crunch41/eden-room-docker/blob/main/scripts/upstream.py) finds the tip of Eden's `master` and compares it, the base image and this repository with the labels on the published `latest` image. If nothing changed, the run stops, unless the image is a week old: it installs Ubuntu packages, so it is rebuilt weekly for their updates. A manual run with an upstream ref always builds that ref.
-2. **Patch.** The patches are applied with a 3-way merge, so small upstream changes around them are absorbed. [`scripts/patch-watch.py`](https://github.com/Crunch41/eden-room-docker/blob/main/scripts/patch-watch.py) lists upstream commits that touched files a patch depends on.
+2. **Patch.** The patches are applied with a 3-way merge, so small upstream changes around them are absorbed. [`scripts/patch-watch.py`](https://github.com/Crunch41/eden-room-docker/blob/main/scripts/patch-watch.py) lists the upstream commits since each patch's last review that touched files it depends on, also when there is nothing to build.
 3. **Build and test the room.** [`scripts/build-room.sh`](https://github.com/Crunch41/eden-room-docker/blob/main/scripts/build-room.sh) builds the static room (ccache and downloaded dependencies are cached between runs), and [`tests/test_room_protocol.py`](https://github.com/Crunch41/eden-room-docker/blob/main/tests/test_room_protocol.py) runs it against generated ENet clients and a stand-in lobby.
 4. **Build and test the image.** The image this run built must start as the `eden` user, stop with exit code 0, and pass the protocol tests again (the image reaches the stand-in lobby through `host.docker.internal`).
 5. **Publish.** Only from `main`: the image goes to Docker Hub with its tags, and this README becomes the Docker Hub description. The image's labels record the exact upstream commit, which is how the next run knows what was built. Nothing is committed back to this repository.
@@ -216,8 +216,8 @@ A manual run with an upstream ref publishes its pinning tag but never moves `lat
 
 When something goes wrong:
 
-- **A patch no longer applies, or the build or tests fail:** an issue titled **Build failed** opens with the failed step and its output (for a patch, the conflicts and git's message), and the last good image stays published. The next successful build closes it. A run that GitHub doesn't start at all, for example because of a billing problem, can't open an issue.
-- **Upstream touched code a patch depends on** (even if the patch still applies): an issue titled **Patch review needed** lists the upstream commits. Read the patch against them, and when it is still right, set its `reviewed_against` in `patch-watch.json`. A clean apply and green tests don't prove a patch still works: in November 2026 upstream's move to Jacinth and Hydrocarbon broke the lobby with every patch applying and every test passing, which is why the stand-in lobby now checks the update format and the re-registration after a 404.
+- **A patch no longer applies, or the build or tests fail:** an issue titled **Build failed** opens with the failed step and its output (for a patch, the conflicts and git's message), and the last good image stays published. The next run that succeeds closes it. A run that GitHub doesn't start at all, for example because of a billing problem, can't open an issue.
+- **Upstream touched code a patch depends on** (even if the patch still applies): an issue titled **Patch review needed** lists the upstream commits since the patch was last reviewed. Read the patch against them. When it is still right, setting its `reviewed_against` in [`patch-watch.json`](https://github.com/Crunch41/eden-room-docker/blob/main/patch-watch.json), where the rules are, clears them, and the issue closes itself once none are left. A clean apply and green tests don't prove a patch still works: in November 2026 upstream's move to Jacinth and Hydrocarbon broke the lobby with every patch applying and every test passing, which is why the stand-in lobby now checks the update format and the re-registration after a 404.
 
 `tests/test_room_protocol.py` runs the room over the real ENet protocol:
 
@@ -228,7 +228,7 @@ When something goes wrong:
 - lobby updates in the lobby's player format, re-registration after a 404, and requests without `Expect: 100-continue`;
 - with `--binary`, a room whose log file can't be written.
 
-The other tests cover the scripts: `tests/test_entrypoint.py` (exit status and signal handling), `tests/test_stats_page.py` (the stats page's script parses; needs Node.js), `tests/test_upstream.py` and `tests/test_patch_watch.py`.
+The other tests cover the scripts: `tests/test_entrypoint.py` (exit status and signal handling), `tests/test_stats_page.py` (the stats page's script parses; needs Node.js), `tests/test_upstream.py`, `tests/test_patch_watch.py` and `tests/test_shell_scripts.py`.
 
 ## Changing a patch
 
@@ -266,7 +266,8 @@ Conventions in the patches:
 | `scripts/patches.sh` | Fetch upstream, apply, prepare for editing, export |
 | `scripts/upstream.py` | Find the commit to build and decide whether to build |
 | `scripts/patch-watch.py` | Flag upstream changes that may affect a patch |
-| `scripts/issue.sh` | Open and close the CI issues |
+| `scripts/issue.sh` | Open, update and close the CI issues |
+| `scripts/retry.sh` | Run a command again when a server refuses it |
 | `scripts/check-shared.sh`, `scripts/shared.sha256` | Check the scripts shared with the other Crunch41 patch repositories are unchanged copies |
 | `tests/` | The tests above |
 | `LICENSE.txt` | Eden's GPL-3.0 licence, which the patches are under |
