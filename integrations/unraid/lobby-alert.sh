@@ -32,7 +32,8 @@ $name = getenv('ROOM') ?: ($env['ROOM_NAME'] ?? '');
 $list = getenv('LOBBY') ?: rtrim($env['WEB_API_URL'] ?? '', '/') . '/lobby';
 
 $state = json_decode((string)@file_get_contents($stateFile), true) ?: [];
-$state += ['gone' => 0, 'unread' => 0, 'unread_told' => false]; // Times; 0 = it isn't
+// "gone" and "unread" are times, 0 = it isn't. "told" stays false until the message got out.
+$state += ['gone' => 0, 'told' => !empty($state['gone']), 'unread' => 0, 'unread_told' => false];
 
 /** Whether the list names the room; null when the list can't be read. */
 $listed = function () use ($list, $name) {
@@ -42,11 +43,14 @@ $listed = function () use ($list, $name) {
     $rooms = curl_getinfo($curl, CURLINFO_RESPONSE_CODE) === 200 ? (json_decode((string)$body, true)['rooms'] ?? null) : null;
     return is_array($rooms) ? in_array(trim($name), array_map(fn($room) => trim($room['name'] ?? ''), $rooms), true) : null;
 };
+/** Sends a message. False when Unraid couldn't take it, so the next run tries again. */
 $tell = function ($subject, $text) use ($notify) {
     echo "$subject: $text\n";
     // "warning" reaches the same places for both messages; many setups send "normal" nowhere.
     passthru(escapeshellarg($notify) . ' -e ' . escapeshellarg('Eden room') . ' -s ' . escapeshellarg($subject)
-        . ' -d ' . escapeshellarg($text) . ' -i warning');
+        . ' -d ' . escapeshellarg($text) . ' -i warning', $code);
+    if ($code) echo "That message was not sent (code $code). The next run tries again.\n";
+    return $code === 0;
 };
 $length = function ($seconds) {
     $minutes = max(1, (int)round($seconds / 60));
@@ -72,23 +76,25 @@ if ($here === null) {
     $state['unread'] = $state['unread'] ?: $now;
     echo "Can't read the lobby list.\n";
     if (!$state['unread_told'] && $now - $state['unread'] >= 6 * 3600) {
-        $state['unread_told'] = true;
-        $tell('Eden room: the lobby does not answer', 'The public room list has not answered for ' . $length($now - $state['unread'])
+        $state['unread_told'] = $tell('Eden room: the lobby does not answer', 'The public room list has not answered for ' . $length($now - $state['unread'])
             . ', so nobody can see any room there. Nothing to do on your side unless Eden moved it (WEB_API_URL).');
     }
 } else {
     $state['unread'] = 0;
     $state['unread_told'] = false;
-    if (!$here && !$state['gone']) {
-        $state['gone'] = $now;
+    if (!$here && !$state['told']) {
+        $state['gone'] = $state['gone'] ?: $now;
         $running = !$found ? "The container $container does not exist."
             : (empty($found['State']['Running']) ? 'Its container is stopped: start it on the Docker page.'
                 : 'Its container is running. When nobody is playing, restart it on the Docker page.');
-        $tell('Eden room is not in the lobby', "Players can't find your room in Eden's public list. $running");
-    } elseif ($here && $state['gone']) {
-        $tell('Eden room is back in the lobby', 'Players can find it again. It was missing for about ' . $length($now - $state['gone']) . '.');
-        $state['gone'] = 0;
+        $state['told'] = $tell('Eden room is not in the lobby', "Players can't find your room in Eden's public list. $running");
+    } elseif ($here && $state['told']) {
+        if ($tell('Eden room is back in the lobby', 'Players can find it again. It was missing for about ' . $length($now - $state['gone']) . '.')) {
+            $state['gone'] = 0;
+            $state['told'] = false;
+        }
     } else {
+        if ($here) $state['gone'] = 0;
         echo $here ? "The room is in the lobby.\n" : "The room is still not in the lobby.\n";
     }
 }
