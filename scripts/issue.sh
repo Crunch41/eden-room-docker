@@ -7,11 +7,13 @@
 #   scripts/issue.sh once <title> <body-file>    open the issue, unless this title was ever used
 #   scripts/issue.sh close <title> <comment>     close the open issue with a comment
 #   scripts/issue.sh failed-steps                print the names of this run's failed steps
+# A new issue is assigned to the repository's owner, so GitHub notifies them.
 set -euo pipefail
 action="${1:-}" title="${2:-}"
 repo="${GITHUB_REPOSITORY:?}"
 
 usage() { sed -n '3,9p' "$0" >&2; exit 2; }
+gh() { bash "$(dirname "${BASH_SOURCE[0]}")/retry.sh" gh "$@"; }
 run_url() { echo "${GITHUB_SERVER_URL:-https://github.com}/$repo/actions/runs/${GITHUB_RUN_ID:-}"; }
 
 # The number of the newest issue with exactly this title, or nothing.
@@ -39,7 +41,11 @@ case "$action" in
     body="$(fit "$3")"
     if [ "$action" = once ]; then number="$(find_issue all)"; else number="$(find_issue open)"; fi
     if [ -z "$number" ]; then
-      gh issue create --repo "$repo" --title "$title" --body-file "$body"
+      url="$(gh issue create --repo "$repo" --title "$title" --body-file "$body")"
+      echo "$url"
+      # A call of its own: a refused assignment must not repeat the issue or fail the run.
+      gh api --silent --method POST "repos/$repo/issues/${url##*/}/assignees" -f "assignees[]=${repo%%/*}" \
+        || echo "::warning::$url has no assignee, so GitHub notifies nobody"
     elif [ "$action" = open ]; then
       gh issue comment "$number" --repo "$repo" --body-file "$body"
     elif [ "$action" = update ]; then
@@ -56,7 +62,7 @@ case "$action" in
   failed-steps)
     # A step that has just failed can take a few seconds to show up in the API.
     for wait in ${ISSUE_WAITS-2 5 10} ""; do
-      names="$(gh api "repos/$repo/actions/runs/${GITHUB_RUN_ID:?}/attempts/${GITHUB_RUN_ATTEMPT:-1}/jobs?per_page=100" \
+      names="$(command gh api "repos/$repo/actions/runs/${GITHUB_RUN_ID:?}/attempts/${GITHUB_RUN_ATTEMPT:-1}/jobs?per_page=100" \
         --jq '[.jobs[].steps[]? | select(.conclusion == "failure") | .name] | join(", ")' 2>/dev/null || true)"
       if [ -n "$names" ] || [ -z "$wait" ]; then break; fi
       sleep "$wait"

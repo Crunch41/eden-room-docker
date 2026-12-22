@@ -11,6 +11,9 @@ against the patch's watch rules (watched paths and keywords). A patch without
 A finding therefore stays until the patch is reviewed, and the "Patch review
 needed" issue that lists them can close itself when none are left.
 
+A watched file that upstream moved or deleted since the review is listed too,
+because its path no longer matches anything.
+
 Findings are advisory: they go to the step summary, as ::warning:: lines and
 to a findings file that the workflow turns into an issue, and the build
 carries on. Set "strict": true in the manifest to exit 1 on findings instead.
@@ -42,10 +45,12 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 
 RECORD = "\x1e"
 FIELD = "\x1f"
+RETRY_WAITS = (5, 20, 60)  # seconds before each new attempt at reading upstream
 
 
 class Skip(Exception):
@@ -90,15 +95,26 @@ def run_git(args: list[str], cwd: str | None = None) -> str:
     return proc.stdout
 
 
+def run_git_retry(args: list[str], cwd: str | None = None) -> str:
+    """run_git for calls to upstream's server, which refuses one now and then."""
+    for wait in RETRY_WAITS:
+        try:
+            return run_git(args, cwd)
+        except Skip as exc:
+            print(f"{exc}; trying again in {wait} s", file=sys.stderr)
+            time.sleep(wait)
+    return run_git(args, cwd)
+
+
 def ensure_mirror(url: str, work_dir: str) -> str:
     """Blob-less bare mirror of upstream: enough for messages and file names."""
     if os.path.isdir(os.path.join(work_dir, "objects")):
         # An older mirror still works if it has the commits asked for.
         with contextlib.suppress(Skip):
-            run_git(["fetch", "--quiet", "--force", "origin", "+refs/*:refs/*"], cwd=work_dir)
+            run_git_retry(["fetch", "--quiet", "--force", "origin", "+refs/*:refs/*"], cwd=work_dir)
         return work_dir
     os.makedirs(os.path.dirname(work_dir) or ".", exist_ok=True)
-    run_git(["clone", "--quiet", "--filter=blob:none", "--bare", url, work_dir])
+    run_git_retry(["clone", "--quiet", "--filter=blob:none", "--bare", url, work_dir])
     return work_dir
 
 
@@ -128,8 +144,9 @@ def read_commits(repo: str, old: str, new: str) -> list[Commit]:
         order.append(sha)
 
     # Changed paths. Merge commits list no files against their first parent,
-    # which is fine: the work shows up in the merged commits themselves.
-    out = run_git(["log", "--name-only", f"--format={RECORD}%H", rng], cwd=repo)
+    # which is fine: the work shows up in the merged commits themselves. Without
+    # --no-renames a moved file is listed under its new path only.
+    out = run_git(["log", "--name-only", "--no-renames", f"--format={RECORD}%H", rng], cwd=repo)
     for chunk in out.split(RECORD):
         lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
         if not lines:
@@ -141,27 +158,51 @@ def read_commits(repo: str, old: str, new: str) -> list[Commit]:
     return [commits[s] for s in order]
 
 
-def pending_commits(repo: str, patches: list[dict], old: str, new: str) -> dict[str, list[Commit]]:
-    """For each patch, the upstream commits in `new` since its last review, or
-    since the last build (`old`) when it has no review on record that the
-    mirror knows."""
-    ranges: dict[str, list[Commit]] = {}
-
-    def since(sha: str) -> list[Commit]:
-        if sha not in ranges:
-            ranges[sha] = read_commits(repo, sha, new)
-        return ranges[sha]
-
-    pending: dict[str, list[Commit]] = {}
+def review_starts(repo: str, patches: list[dict], old: str) -> dict[str, str]:
+    """The commit each patch is checked from: its last review, or the last build
+    (`old`) when it has no review on record that the mirror knows."""
+    starts: dict[str, str] = {}
     for patch in patches:
-        ref = str(patch.get("reviewed_against") or "").strip()
-        reviewed = ""
+        pid, ref = patch.get("id") or "", str(patch.get("reviewed_against") or "").strip()
+        starts[pid] = old
         if ref:
-            with contextlib.suppress(Skip):
-                reviewed = run_git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=repo).strip()
-        start = reviewed or old
-        pending[patch.get("id") or ""] = since(start) if start else []
-    return pending
+            try:
+                starts[pid] = run_git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"], cwd=repo).strip()
+            except Skip:
+                print(f"::warning::patch-watch: '{pid}' was reviewed against {ref}, which upstream doesn't have. "
+                      "It is checked from the last build instead.")
+    return starts
+
+
+def pending_commits(repo: str, starts: dict[str, str], new: str) -> dict[str, list[Commit]]:
+    """For each patch, the upstream commits in `new` that still need a review."""
+    ranges = {start: read_commits(repo, start, new) for start in set(starts.values()) if start}
+    return {pid: ranges.get(start, []) for pid, start in starts.items()}
+
+
+def gone_paths(repo: str, patches: list[dict], starts: dict[str, str], new: str) -> list[tuple[str, str]]:
+    """(patch id, watched path) for each path that upstream moved or deleted
+    since the patch's last review, so that it matches no file in `new`."""
+    trees: dict[str, set[str]] = {}
+
+    def files(sha: str) -> set[str]:
+        if sha not in trees:
+            trees[sha] = set(run_git(["ls-tree", "-r", "-z", "--name-only", sha], cwd=repo).split("\0")) - {""}
+        return trees[sha]
+
+    gone: list[tuple[str, str]] = []
+    for patch in patches:
+        start = starts.get(patch.get("id") or "")
+        if not start or patch.get("disposition") == "drop":
+            continue
+        # A review can be of a newer commit than the build. Files that `new`
+        # doesn't have yet are not gone, so compare from where the two part.
+        base = run_git(["merge-base", start, new], cwd=repo).strip()
+        removed = (files(base) & files(start)) - files(new)
+        for path in patch.get("watch_paths") or []:
+            if any(path_matches(f, path) for f in removed) and not any(path_matches(f, path) for f in files(new)):
+                gone.append((patch.get("id") or "(unnamed patch)", path))
+    return gone
 
 
 def normalise(path: str) -> str:
@@ -243,9 +284,10 @@ def md_escape(text: str) -> str:
     return text.replace("|", "\\|").replace("\r", "").strip()
 
 
-def findings_key(findings: list[Finding]) -> str:
+def findings_key(findings: list[Finding], gone: list[tuple[str, str]] | None = None) -> str:
     """The same for the same findings, so issue.sh can tell when the list changed."""
     pairs = sorted(f"{f.patch_id} {f.commit.sha}" for f in findings)
+    pairs += sorted(f"{pid} gone {path}" for pid, path in gone or [])
     return hashlib.sha256("\n".join(pairs).encode()).hexdigest()[:16]
 
 
@@ -257,10 +299,11 @@ def build_report(
     commits: list[Commit],
     findings: list[Finding],
     patches: list[dict],
+    gone: list[tuple[str, str]] | None = None,
 ) -> str:
     lines: list[str] = []
-    if findings:
-        lines.append(f"<!-- key: {findings_key(findings)} -->")
+    if findings or gone:
+        lines.append(f"<!-- key: {findings_key(findings, gone)} -->")
     lines.append(f"## Upstream changes: `{upstream_name}`")
     lines.append("")
     if not old:
@@ -270,6 +313,20 @@ def build_report(
     else:
         lines.append(f"`{old[:9]}` to `{new[:9]}`, {len(commits)} commit(s), {upstream_url}")
     lines.append("")
+
+    if gone:
+        lines.append(f"### Watched files that are gone: {len(gone)}")
+        lines.append("")
+        lines.append(
+            "Upstream moved or deleted these since the patch's last review, so changes to that code "
+            "no longer show up here. Find where the code went, and correct the patch's `watch_paths` "
+            "in patch-watch.json."
+        )
+        lines.append("")
+        lines.append("| Patch | Watched path |")
+        lines.append("|---|---|")
+        lines.extend(f"| `{pid}` | `{md_escape(path)}` |" for pid, path in gone)
+        lines.append("")
 
     if findings:
         lines.append(f"### Patches to review: {len(findings)} finding(s)")
@@ -288,7 +345,7 @@ def build_report(
                 f"| {f.reason} | {md_escape(', '.join(f.matched))} |"
             )
         lines.append("")
-    else:
+    elif not gone:
         lines.append("### No findings")
         lines.append("")
         lines.append("No upstream commit since the last reviews touched a watched path or matched enough "
@@ -402,6 +459,7 @@ def main(argv: list[str]) -> int:
     old, new = (args.old or "").strip(), args.new.strip()
     report: str
     findings: list[Finding] = []
+    gone: list[tuple[str, str]] = []
 
     outcome = "false"
     try:
@@ -409,9 +467,11 @@ def main(argv: list[str]) -> int:
         commits: list[Commit] = []
         with contextlib.suppress(Skip):  # only a table in the report
             commits = read_commits(mirror, old, new) if old and old != new else []
-        findings = evaluate(patches, pending_commits(mirror, patches, old, new), manifest.get("ignore_paths"))
-        outcome = "true" if findings else "false"
-        report = build_report(name, url, old, new, commits, findings, patches)
+        starts = review_starts(mirror, patches, old)
+        findings = evaluate(patches, pending_commits(mirror, starts, new), manifest.get("ignore_paths"))
+        gone = gone_paths(mirror, patches, starts, new)
+        outcome = "true" if findings or gone else "false"
+        report = build_report(name, url, old, new, commits, findings, patches, gone)
     except Skip as exc:
         outcome = "unknown"
         print(f"::warning::patch-watch skipped for {name}: {exc}")
@@ -435,17 +495,19 @@ def main(argv: list[str]) -> int:
             f"::warning::patch-watch: '{f.patch_id}' may be affected by upstream "
             f"{f.commit.short} ({f.commit.subject[:90]}): {f.reason}: {', '.join(f.matched)}"
         )
+    for pid, path in gone:
+        print(f"::warning::patch-watch: '{pid}' watches {path}, which upstream moved or deleted")
 
     if args.findings_out:
         with open(args.findings_out, "w", encoding="utf-8") as fh:
-            if findings:
+            if findings or gone:
                 fh.write(report)
         if os.environ.get("GITHUB_OUTPUT"):
             with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
                 fh.write(f"findings={outcome}\n")
-                fh.write(f"findings_count={len(findings)}\n")
+                fh.write(f"findings_count={len(findings) + len(gone)}\n")
 
-    if findings and manifest.get("strict"):
+    if (findings or gone) and manifest.get("strict"):
         return 1
     return 0
 

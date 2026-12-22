@@ -35,6 +35,8 @@ os.environ.update({
     "GIT_COMMITTER_NAME": "test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
 })
 
+pw.RETRY_WAITS = (0, 0, 0)  # an upstream that can't be read is tried again without a pause
+
 PASS, FAIL = [], []
 
 
@@ -283,9 +285,100 @@ def test_end_to_end():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_moved_files():
+    print("\n[moved and deleted files]")
+    tmp = tempfile.mkdtemp(prefix="pw-moved-")
+    try:
+        up = os.path.join(tmp, "upstream")
+        os.makedirs(up)
+        git(["init", "-q", "-b", "main"], up)
+        for path in ("src/old.c", "src/busy.c", "lib/one.c", "docs/keep.md"):
+            commit(up, path, f"int {len(path)};\n" * 20, f"Add {path}")
+        reviewed = git(["rev-parse", "HEAD"], up)
+
+        def move(old, new):
+            os.makedirs(os.path.dirname(os.path.join(up, new)), exist_ok=True)
+            git(["mv", old, new], up)
+            git(["commit", "-qm", f"Move {old}"], up)
+            return git(["rev-parse", "HEAD"], up)
+
+        moved = move("src/old.c", "src/net/new.c")
+        commit(up, "src/net/new.c", "int changed;\n", "Change the moved file")
+        move("src/busy.c", "src/net/busy.c")
+        head = move("lib/one.c", "src/one.c")
+        patches = [
+            {"id": "moved", "watch_paths": ["src/old.c", "docs/keep.md"], "reviewed_against": reviewed},
+            {"id": "busy", "watch_paths": ["src/busy.c"], "busy_paths": ["src/busy.c"], "reviewed_against": reviewed},
+            {"id": "folder", "watch_paths": ["lib/"], "reviewed_against": reviewed},
+            {"id": "name-only", "watch_paths": ["one.c"], "reviewed_against": reviewed},
+            {"id": "own-file", "watch_paths": ["src/ours.c"], "reviewed_against": reviewed},
+            {"id": "dropped", "watch_paths": ["src/old.c"], "disposition": "drop", "reviewed_against": reviewed},
+        ]
+
+        def run(name, patches, new, old=reviewed):
+            mpath, findings = os.path.join(tmp, "patch-watch.json"), os.path.join(tmp, f"{name}.md")
+            write_manifest(mpath, {"upstreams": {"main": {"url": up}}, "patches": patches})
+            output = os.environ["GITHUB_OUTPUT"] = os.path.join(tmp, f"{name}.out")
+            try:
+                pw.main(["--manifest", mpath, "--old", old, "--new", new, "--work-dir", os.path.join(tmp, "mirror"),
+                         "--summary-out", os.path.join(tmp, "summary.md"), "--findings-out", findings])
+            finally:
+                del os.environ["GITHUB_OUTPUT"]
+            return read(findings), read(output)
+
+        text, output = run("moved", patches, head)
+        gone = text.split("### Patches to review")[0]
+        check("the commit that moves a watched file is flagged", f"| `moved` | `{moved[:9]}`" in text, text)
+        check("a moved file is listed as gone", "| `moved` | `src/old.c` |" in gone, text)
+        check("a file that is still there isn't", "docs/keep.md" not in gone)
+        check("an emptied folder is gone", "| `folder` | `lib/` |" in gone)
+        check("a bare file name still matches after a move", "`name-only`" not in gone)
+        check("a file upstream never had isn't gone", "`own-file`" not in gone)
+        check("a dropped patch isn't checked", "`dropped`" not in gone)
+        check("both kinds are counted", "findings_count=6" in output, output)  # 3 commits, 3 paths
+
+        text, output = run("busy", patches[1:2], head)
+        check("a gone file counts without any other finding", "findings=true" in output and "### No findings" not in text)
+        check("the key comes first", text.startswith("<!-- key: "))
+        check("the key changes with what is gone", pw.findings_key([], [("p", "a")]) != pw.findings_key([], [("p", "b")]))
+        check("the key stays the same when nothing is gone", pw.findings_key([], []) == pw.findings_key([]))
+
+        fixed = [dict(patches[1], watch_paths=["src/net/busy.c"], reviewed_against=head)]
+        check("a corrected path clears it", "findings=false" in run("fixed", fixed, head)[1])
+        newer = [{"id": "newer", "watch_paths": ["src/net/new.c"], "reviewed_against": head}]
+        check("a file from a newer review isn't gone in an older build",
+              "findings=false" in run("newer", newer, reviewed)[1])
+
+        log = io.StringIO()
+        with contextlib.redirect_stdout(log):
+            text, output = run("typo", [dict(patches[0], reviewed_against="abc1234")], head)
+        check("an unknown review point is reported and the last build used",
+              "'moved' was reviewed against abc1234" in log.getvalue() and "src/old.c" in text)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_upstream_is_tried_again():
+    print("\n[retry]")
+    calls, real = [], pw.run_git
+
+    def refused_twice(args, cwd=None):
+        calls.append(args[0])
+        if len(calls) < 3:
+            raise pw.Skip("refused")
+        return ""
+    pw.run_git = refused_twice
+    try:
+        pw.ensure_mirror("url", os.path.join(tempfile.gettempdir(), "pw-no-such-folder", "mirror"))
+        check("a refused clone is tried again", calls == ["clone"] * 3, str(calls))
+    finally:
+        pw.run_git = real
+
+
 def main():
     tests = [test_path_matching, test_keyword_matching, test_threshold_behaviour, test_reviewed_filter,
-             test_ignore_paths, test_busy_paths, test_coverage_check, test_end_to_end]
+             test_ignore_paths, test_busy_paths, test_coverage_check, test_end_to_end, test_moved_files,
+             test_upstream_is_tried_again]
     for test in tests:
         # patch-watch prints GitHub annotations (::error::, ::warning::) for the
         # cases these tests cause on purpose. Keep them out of the log; show a

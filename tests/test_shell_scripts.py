@@ -21,10 +21,17 @@ FAKE_GH = r'''
 import json, os, sys
 from pathlib import Path
 state, args = Path(os.environ["GH_STATE"]), sys.argv[1:]
-opt = {a: args[i + 1] for i, a in enumerate(args[:-1]) if a.startswith("--")}
+opt = {a: args[i + 1] for i, a in enumerate(args[:-1]) if a.startswith("-")}
 issues = {int(p.stem): json.loads(p.read_text(encoding="utf-8")) for p in state.glob("*.json")}
 def save(n, issue): (state / f"{n}.json").write_text(json.dumps(issue), encoding="utf-8")
 def body(): return opt["--body"] if "--body" in opt else Path(opt["--body-file"]).read_text(encoding="utf-8")
+refused = state / "refused"
+if refused.exists() and int(refused.read_text()) > 0:
+    refused.write_text(str(int(refused.read_text()) - 1)); sys.exit("HTTP 502")
+if args[0] == "api" and opt.get("--method") == "POST":
+    if os.environ.get("GH_NO_ASSIGN"): sys.exit("HTTP 403")
+    number = int([a for a in args if a.startswith("repos/")][0].split("/")[4]); issue = issues[number]
+    issue["assignees"].append(opt["-f"].split("=")[1]); save(number, issue); sys.exit()
 if args[0] == "api":
     calls = state / "calls"; n = int(calls.read_text()) + 1 if calls.exists() else 1
     calls.write_text(str(n)); print("Publish" if n >= int(os.environ["GH_STEP_AFTER"]) else "")
@@ -35,7 +42,9 @@ if verb == "list":
     hits = [n for n, i in issues.items() if i["title"] == title and (opt["--state"] == "all" or i["open"])]
     print(max(hits) if hits else "")
 elif verb == "create":
-    save(max(issues, default=0) + 1, {"title": opt["--title"], "body": body(), "open": True, "comments": []})
+    number = max(issues, default=0) + 1
+    save(number, {"title": opt["--title"], "body": body(), "open": True, "comments": [], "assignees": []})
+    print(f'https://github.com/{opt["--repo"]}/issues/{number}')
 else:
     number = int(args[2]); issue = issues[number]
     if verb == "comment": issue["comments"].append(body())
@@ -73,10 +82,11 @@ class Issues(Case):
         self.env.update(PATH=f'{self.dir / "bin"}{os.pathsep}{os.environ["PATH"]}', GH_STATE=str(self.dir / "state"),
                         GITHUB_REPOSITORY="o/r", GITHUB_RUN_ID="7", GH_STEP_AFTER="1")
 
-    def issue(self, action, title, text):
+    def issue(self, action, title, text, **env):
         body = self.dir / "body.md"
         body.write_text(text, encoding="utf-8", newline="\n")
-        self.bash(ROOT / "scripts" / "issue.sh", action, title, text if action == "close" else body.as_posix())
+        return self.bash(ROOT / "scripts" / "issue.sh", action, title,
+                         text if action == "close" else body.as_posix(), **env)
 
     def issues(self):
         return [json.loads(p.read_text(encoding="utf-8")) for p in sorted((self.dir / "state").glob("*.json"))]
@@ -87,7 +97,24 @@ class Issues(Case):
         self.issue("close", "Build failed", "Working again")
         self.issue("close", "Build failed", "nothing open: no effect")
         self.assertEqual(self.issues(), [{"title": "Build failed", "body": "first", "open": False,
-                                          "comments": ["second", "Working again"]}])
+                                          "comments": ["second", "Working again"], "assignees": ["o"]}])
+
+    def test_every_new_issue_is_assigned_to_the_owner(self):
+        for action in ("open", "update", "once"):
+            self.issue(action, action, "text")
+        self.assertEqual([i["assignees"] for i in self.issues()], [["o"]] * 3)
+
+    def test_a_refused_assignment_keeps_the_issue_and_the_run(self):
+        done = self.issue("open", "Build failed", "text", GH_NO_ASSIGN="1")
+        self.assertEqual([(i["title"], i["assignees"]) for i in self.issues()], [("Build failed", [])])
+        self.assertIn("::warning::https://github.com/o/r/issues/1 has no assignee", done.stdout)
+
+    def test_a_refused_request_is_tried_again(self):
+        for action, title in (("open", "Build failed"), ("close", "Build failed")):
+            (self.dir / "state" / "refused").write_text("2")
+            self.issue(action, title, "text")
+        issue, = self.issues()
+        self.assertEqual((issue["open"], issue["assignees"]), (False, ["o"]))
 
     def test_update_replaces_the_text_and_comments_only_on_new_findings(self):
         self.issue("update", "Review", "<!-- key: a -->\nbuild 1")
