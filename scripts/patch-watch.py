@@ -196,8 +196,12 @@ def gone_paths(repo: str, patches: list[dict], starts: dict[str, str], new: str)
         if not start or patch.get("disposition") == "drop":
             continue
         # A review can be of a newer commit than the build. Files that `new`
-        # doesn't have yet are not gone, so compare from where the two part.
-        base = run_git(["merge-base", start, new], cwd=repo).strip()
+        # doesn't have yet are not gone, so compare from where the two part, or
+        # from the review itself when they share no history.
+        try:
+            base = run_git(["merge-base", start, new], cwd=repo).strip()
+        except Skip:
+            base = start
         removed = (files(base) & files(start)) - files(new)
         for path in patch.get("watch_paths") or []:
             if any(path_matches(f, path) for f in removed) and not any(path_matches(f, path) for f in files(new)):

@@ -354,6 +354,16 @@ def test_moved_files():
             text, output = run("typo", [dict(patches[0], reviewed_against="abc1234")], head)
         check("an unknown review point is reported and the last build used",
               "'moved' was reviewed against abc1234" in log.getvalue() and "src/old.c" in text)
+
+        git(["checkout", "-q", "--orphan", "elsewhere"], up)
+        foreign = commit(up, "src/foreign.c", "int f;\n", "Start somewhere else")
+        git(["checkout", "-q", "main"], up)
+        text, output = run("foreign", [dict(patches[1], id="foreign", watch_paths=["src/foreign.c", "docs/keep.md"],
+                                            reviewed_against=foreign), patches[0]], head)
+        check("a review of unrelated history doesn't hide the other patches",
+              "| `moved` | `src/old.c` |" in text and f"| `moved` | `{moved[:9]}`" in text, output)
+        check("and is compared with the reviewed files themselves",
+              "| `foreign` | `src/foreign.c` |" in text and "| `foreign` | `docs/keep.md` |" not in text, text)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
