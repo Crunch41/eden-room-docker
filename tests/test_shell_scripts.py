@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -33,6 +34,7 @@ if args[0] == "api" and opt.get("--method") == "POST":
     number = int([a for a in args if a.startswith("repos/")][0].split("/")[4]); issue = issues[number]
     issue["assignees"].append(opt["-f"].split("=")[1]); save(number, issue); sys.exit()
 if args[0] == "api":
+    if "started_at" in opt["--jq"]: print(os.environ["GH_STARTED"]); sys.exit()
     calls = state / "calls"; n = int(calls.read_text()) + 1 if calls.exists() else 1
     calls.write_text(str(n)); print("Publish" if n >= int(os.environ["GH_STEP_AFTER"]) else "")
     sys.exit()
@@ -146,6 +148,14 @@ class Issues(Case):
                          "unknown")
 
 
+    def test_a_run_that_lasted_to_its_limit_ran_out_of_time(self):
+        script, now = ROOT / "scripts" / "issue.sh", int(time.time())
+        for minutes, expected in ((60, 0), (10, 1)):  # stopped by hand after 10
+            done = self.bash(script, "out-of-time", "60", check=False, GH_STARTED=str(now - minutes * 60))
+            self.assertEqual(done.returncode, expected, done.stderr)
+        self.assertEqual(self.bash(script, "out-of-time", "60", check=False, GH_STARTED="").returncode, 1)
+
+
 class Retry(Case):
     def attempts(self, succeed_on):
         script = self.dir / "flaky.sh"
@@ -249,6 +259,33 @@ class PatchWork(Case):
         self.export()
         self.prepare()
         self.assertTrue((self.work / "three.txt").exists())
+
+    def test_prepare_keeps_a_stash_and_a_commit_on_another_branch(self):
+        (self.work / "two.txt").write_text("later\n", encoding="utf-8", newline="\n")
+        self.git(self.work, "stash")
+        refused = self.prepare(check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("it has a stash", refused.stderr)
+        self.git(self.work, "stash", "drop")
+        self.git(self.work, "switch", "-q", "-c", "idea")
+        self.prepare()  # a branch without anything new is no reason to stop
+        self.git(self.work, "switch", "-q", "-c", "idea")
+        self.commit(self.work, "idea.txt", "idea\n", "Add an idea")
+        self.git(self.work, "switch", "-q", "--detach", "refs/patches/saved")
+        for command in (self.prepare, self.export, self.prepare):  # export writes what is checked out
+            done = command(check=False)
+            self.assertEqual(done.returncode, 0 if command == self.export else 1, done.stderr)
+        self.assertIn("weren't exported", done.stderr)
+        self.assertEqual(self.git(self.work, "show", "idea:idea.txt"), "idea")
+
+    def test_prepare_stops_when_git_cannot_read_the_work(self):
+        self.git(self.dir, "init", "-q", "-b", "main")  # the repository around work/upstream
+        (self.dir / ".gitignore").write_text("*\n", encoding="utf-8")
+        self.git(self.dir, "commit", "-q", "--allow-empty", "-m", "Outer")
+        self.git(self.dir, "update-ref", "refs/remotes/origin/main", "HEAD")
+        (self.work / ".git" / "HEAD").write_text("broken\n", encoding="utf-8")
+        self.assertNotEqual(self.prepare(check=False).returncode, 0)
+        self.assertTrue((self.work / "two.txt").exists())
 
     def test_prepare_and_export_stop_at_a_change_without_a_commit(self):
         (self.work / "two.txt").write_text("changed\n", encoding="utf-8")

@@ -218,7 +218,7 @@ It is served by BusyBox's `httpd`, a separate process at the lowest CPU and disk
 ### Tags
 
 - `latest`: the newest build of Eden's `master`.
-- `<eden-commit>-<repo-commit>`, for example `0bba074040-1a2b3c4`: one exact build, for pinning.
+- `<eden-commit>-<repo-commit>`, for example `8bc56280e7-1a2b3c4`: one exact build, for pinning.
 
 ## How updates work
 

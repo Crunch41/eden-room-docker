@@ -35,8 +35,8 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    # A step that runs into its own limit fails, and a failed run opens an issue. A run that
-    # reaches the limit below just stops, like one stopped by hand, and tells nobody.
+    # A step that runs into its own limit fails, and a failed run opens an issue. So does a run
+    # that reaches the limit below, which the last step repeats.
     timeout-minutes: 60
     permissions:
       contents: read
@@ -262,7 +262,7 @@ jobs:
         run: bash scripts/issue.sh close "Build failed" "Working again. $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID finished, and Eden $VERSION is published."
 
       - name: Open an issue for a failed build
-        if: failure() && env.MAIN == 'true'
+        if: (failure() || cancelled()) && env.MAIN == 'true'
         shell: bash  # not the logging shell: step.log must keep the failed step's output
         env:
           GH_TOKEN: ${{ github.token }}
@@ -270,6 +270,8 @@ jobs:
           COMMIT: ${{ steps.upstream.outputs.commit }}
           PUBLISHED: ${{ steps.publish.outcome }}
         run: |
+          # Somebody who stops a run knows it. One that reached its time limit is reported.
+          if [ "${{ job.status }}" = cancelled ] && ! bash scripts/issue.sh out-of-time 60; then exit 0; fi
           {
             echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo "Upstream: Eden $REF ($COMMIT)"

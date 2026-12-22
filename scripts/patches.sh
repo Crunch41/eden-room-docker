@@ -17,15 +17,16 @@
 # commit subject becomes the file name. export writes to patches/v<major>/ when
 # that directory exists, so a new major's series starts with mkdir.
 #
-# prepare never throws work away: it stops when work/upstream holds something
-# export hasn't written yet. export stops when patches/ changed after prepare,
-# because it would bring the older patches back, and it leaves patches/ alone
-# until the new files exist.
+# prepare stops when work/upstream holds something export hasn't written yet: a
+# change without a commit, a commit on any branch, or a stash. export stops when
+# patches/ changed after prepare, because it would bring the older patches back,
+# and it leaves patches/ alone until the new files exist.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PATCHES="$ROOT/patches"
 WORK="$ROOT/work/upstream"
+export GIT_CEILING_DIRECTORIES="$ROOT/work"  # a damaged work/upstream isn't this repository
 IDENTITY=(-c user.name=Crunch41 -c user.email=70764418+Crunch41@users.noreply.github.com)
 
 py() { if python3 -c '' 2>/dev/null; then python3 "$@"; else python "$@"; fi; }
@@ -54,10 +55,27 @@ mark_saved() { git -C "$WORK" update-ref refs/patches/saved HEAD; patches_hash >
 
 # Why work/upstream can't be thrown away or exported; nothing when it can.
 unfinished() {
+  local changes
+  changes="$(git -C "$WORK" status --porcelain)" || return 1
   if [[ -d "$WORK/.git/rebase-apply" || -d "$WORK/.git/rebase-merge" ]]; then
     echo "a patch is half applied (git -C work/upstream am --continue, or --abort)"
-  elif [[ -n "$(git -C "$WORK" status --porcelain)" ]]; then
+  elif [[ -n "$changes" ]]; then
     echo "it has changes that aren't committed (git -C work/upstream status)"
+  fi
+}
+
+# Why work/upstream can't be thrown away although nothing in it is half done:
+# export writes the commits that are checked out, not a stash or another branch.
+unexported() {
+  local stashes commits
+  stashes="$(git -C "$WORK" stash list)" || return 1
+  # On any branch, and neither upstream's nor in the last export.
+  commits="$(git -C "$WORK" rev-list HEAD --branches --not --remotes \
+    $(git -C "$WORK" for-each-ref --format='%(refname)' refs/patches))" || return 1
+  if [[ -n "$stashes" ]]; then
+    echo "it has a stash (git -C work/upstream stash list)"
+  elif [[ -n "$commits" ]]; then
+    echo "it has commits that weren't exported (git -C work/upstream log --branches HEAD --not --remotes)"
   fi
 }
 
@@ -128,12 +146,11 @@ apply() {
 }
 
 prepare() {
-  local ref="${1:-}" upstream commit why=""
+  local ref="${1:-}" upstream commit why
   if [[ -d "$WORK/.git" ]]; then
+    # Also stops when git can't tell.
     why="$(unfinished)"
-    if [[ -z "$why" && "$(git -C "$WORK" rev-parse HEAD)" != "$(git -C "$WORK" rev-parse -q --verify refs/patches/saved)" ]]; then
-      why="it has commits that weren't exported (git -C work/upstream log refs/patches/base..)"
-    fi
+    [[ -n "$why" ]] || why="$(unexported)"
     if [[ -n "$why" ]]; then
       echo "prepare would throw away work/upstream, but $why." >&2
       echo "Finish and export it, or delete work/upstream if you don't need it." >&2
@@ -189,5 +206,5 @@ case "${1:-}" in
   apply) apply "$2" ;;
   prepare) prepare "${2:-}" ;;
   export) export_patches ;;
-  *) sed -n '2,25p' "$0"; exit 2 ;;
+  *) sed -n '2,24p' "$0"; exit 2 ;;
 esac

@@ -6,13 +6,18 @@
 #                                                one-line comment, so new content gets noticed
 #   scripts/issue.sh once <title> <body-file>    open the issue, unless this title was ever used
 #   scripts/issue.sh close <title> <comment>     close the open issue with a comment
-#   scripts/issue.sh failed-steps                print the names of this run's failed steps
+#   scripts/issue.sh failed-steps                print the names of this run's failed steps, and of a
+#                                                step it was stopped in
+#   scripts/issue.sh out-of-time <minutes>       succeed when this run lasted that long. A run that
+#                                                reaches its time limit counts as cancelled on GitHub,
+#                                                like one that somebody stops
 # A new issue is assigned to the repository's owner, so GitHub notifies them.
 set -euo pipefail
 action="${1:-}" title="${2:-}"
 repo="${GITHUB_REPOSITORY:?}"
+jobs="repos/$repo/actions/runs/${GITHUB_RUN_ID:-}/attempts/${GITHUB_RUN_ATTEMPT:-1}/jobs?per_page=100"
 
-usage() { sed -n '3,9p' "$0" >&2; exit 2; }
+usage() { sed -n '3,13p' "$0" >&2; exit 2; }
 gh() { bash "$(dirname "${BASH_SOURCE[0]}")/retry.sh" gh "$@"; }
 run_url() { echo "${GITHUB_SERVER_URL:-https://github.com}/$repo/actions/runs/${GITHUB_RUN_ID:-}"; }
 
@@ -62,11 +67,17 @@ case "$action" in
   failed-steps)
     # A step that has just failed can take a few seconds to show up in the API.
     for wait in ${ISSUE_WAITS-2 5 10} ""; do
-      names="$(command gh api "repos/$repo/actions/runs/${GITHUB_RUN_ID:?}/attempts/${GITHUB_RUN_ATTEMPT:-1}/jobs?per_page=100" \
-        --jq '[.jobs[].steps[]? | select(.conclusion == "failure") | .name] | join(", ")' 2>/dev/null || true)"
+      names="$(command gh api "$jobs" --jq '[.jobs[].steps[]? | if .conclusion == "failure" then .name
+        elif .conclusion == "cancelled" then .name + " (stopped)" else empty end] | join(", ")' 2>/dev/null || true)"
       if [ -n "$names" ] || [ -z "$wait" ]; then break; fi
       sleep "$wait"
     done
     echo "${names:-unknown}" ;;
+  out-of-time)
+    [ $# -eq 2 ] || usage
+    started="$(gh api "$jobs" --jq '[.jobs[] | select(.status != "completed" and .started_at != null)
+      | .started_at | fromdate] | min // empty')"
+    # A minute less, because GitHub's clock and this one can differ.
+    [ -n "$started" ] && [ $(($(date +%s) - started)) -ge $((($2 - 1) * 60)) ] ;;
   *) usage ;;
 esac
