@@ -105,12 +105,14 @@
     },
     {
       "id": "004-check-relay-and-log-room-traffic-for-internet-play",
-      "purpose": "src/room_patch/room.inc, included inside RoomImpl, with its own loop and relay. Packets: empty and truncated ones are dropped, relay packets are capped at 1536 bytes and optionally budgeted, handler exceptions are caught. Admission: only members relay, a second join on a connection is ignored, rejected peers are disconnected, joins are rate limited per address, moderators only on RFC 1918/loopback addresses. Relay: EDEN_ROOM_RELAY_MODE with LDN and TCP always reliable, throttle pinned at 100%, peer timeouts and ping interval, packets to an unassigned fake IP go to every other member. Log: JOIN/LEAVE/KICK/BAN/CHAT/GAME/STAT/DIAG lines, short checks counted per day, the sessions file",
+      "purpose": "src/room_patch/room.inc, included inside RoomImpl, with its own loop and relay. Packets: empty and truncated ones are dropped, relay packets are capped at 1536 bytes and game info at 640, relay is optionally budgeted, handler exceptions are caught, a warning a client can cause is logged once a minute. Admission: only members relay, a second join on a connection is ignored, rejected peers and those that don't join within 10 seconds are disconnected, joins are rate limited per address, the ban list is saved at every ban (EDEN_ROOM_BAN_LIST_FILE, the format of yuzu_room.cpp's SaveBanList), moderators only on RFC 1918/loopback addresses. Relay: EDEN_ROOM_RELAY_MODE with LDN and TCP always reliable, throttle pinned at 100%, peer timeouts and ping interval, packets to an unassigned fake IP go to every other member. Log: JOIN/LEAVE/KICK/BAN/CHAT/GAME/STAT/DIAG lines, short checks counted per day, the sessions file, who is in the room now (EDEN_ROOM_NOW_FILE)",
       "disposition": "retain",
       "reviewed_against": "fee2923fab92e79547a3e7a0eeca8516b44ba0a7",
       "watch_paths": [
         "src/network/room.cpp",
+        "src/network/room.ixx",
         "src/network/packet.cpp",
+        "src/network/packet.ixx",
         "src/network/room_member.cpp",
         "src/network/room_member.ixx"
       ],

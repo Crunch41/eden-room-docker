@@ -9,9 +9,9 @@ name: Build Eden Room
 # failed run opens an issue and leaves the last good image in place.
 on:
   schedule:
-    # Monday 11:23 Sydney time all year (GitHub applies daylight saving). Off
-    # the hour because GitHub delays runs queued on the hour the most.
-    - cron: '23 11 * * 1'
+    # Monday 11:00 Sydney time all year (GitHub applies daylight saving). GitHub
+    # often starts it hours late.
+    - cron: '0 11 * * 1'
       timezone: Australia/Sydney
   push:
     branches: [main]

@@ -3,7 +3,9 @@
 # binary, docker-entrypoint.sh and stats/ (the stats page).
 FROM ubuntu:24.04
 
+# The upgrade brings fixes that Ubuntu released after its base image.
 RUN apt-get update \
+    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends busybox ca-certificates gosu tini tzdata \
     && rm -rf /var/lib/apt/lists/*
 

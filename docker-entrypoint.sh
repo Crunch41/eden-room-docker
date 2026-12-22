@@ -54,12 +54,18 @@ EDEN_ROOM_RELAY_BUDGET_KBPS="${EDEN_ROOM_RELAY_BUDGET_KBPS:-0}"
 export EDEN_ROOM_RELAY_BUDGET_KBPS
 EDEN_ROOM_DIAG_INTERVAL_SEC="${EDEN_ROOM_DIAG_INTERVAL_SEC:-0}"
 export EDEN_ROOM_DIAG_INTERVAL_SEC
+# The room writes the ban list here after every ban and unban.
+export EDEN_ROOM_BAN_LIST_FILE="$BAN_LIST_FILE"
 # One JSON line per finished session (who, when, how long, which games, ping and
 # connection), for stats tools, and one {"on": ...} line at the start and at every
 # midnight, so days without players still show that the room was on. Visits under
-# 3 seconds without a game are left out. Kept across restarts; never trimmed.
+# 3 seconds without a game are left out; the midnight line has their number. Kept
+# across restarts; never trimmed.
 EDEN_ROOM_SESSIONS_FILE="${EDEN_ROOM_SESSIONS_FILE:-${LOG_DIR}/sessions.jsonl}"
 export EDEN_ROOM_SESSIONS_FILE
+# Who is in the room now, for the stats page and for scripts that wait until it is
+# empty. No file: the room isn't running.
+export EDEN_ROOM_NOW_FILE=/tmp/eden-room-now.json
 # TCP port of the stats page (player dashboard over the sessions file); 0 = off.
 STATS_PORT="${STATS_PORT:-8080}"
 # Who may load it: IPv4 addresses or networks (1.2.3.4, 10.0.0.0/8), separated by
@@ -239,8 +245,10 @@ fi
 
 EDEN_PID=""
 TEE_PID=""
+STOP_ASKED=""
 
 cleanup() {
+    STOP_ASKED=1
     echo ""
     echo "Received shutdown signal, stopping eden-room..."
     if [ -n "$EDEN_PID" ] && kill -0 "$EDEN_PID" 2>/dev/null; then
@@ -340,10 +348,11 @@ log_sink() {
 exec > >(log_sink "$LOG_FILE") 2>&1
 TEE_PID=$!
 
-# The stats page: BusyBox's httpd serving the page and the sessions file, nothing
-# else. It runs at the lowest CPU and disk priority so it can never take time from
-# the room, logs nothing, and the room doesn't depend on it: if it fails, the room
-# carries on.
+# The stats page: BusyBox's httpd serving the page, the sessions file and who is in
+# the room now, nothing else. It runs at the lowest CPU and disk priority so it can
+# never take time from the room, logs nothing, and the room doesn't depend on it: if
+# it fails, the room carries on.
+rm -f "$EDEN_ROOM_NOW_FILE" # Left by a room that crashed
 STATS_PID=""
 start_stats() {
     if [ "${STATS_PORT:-0}" = "0" ]; then
@@ -354,8 +363,10 @@ start_stats() {
     mkdir -p "$root/data"
     cp /usr/local/share/eden-room/stats/index.html "$root/"
     ln -s "$EDEN_ROOM_SESSIONS_FILE" "$root/data/sessions.jsonl"
+    ln -s "$EDEN_ROOM_NOW_FILE" "$root/data/now.json"
     {
-        printf '.jsonl:application/x-ndjson\n'
+        # A text type, which reverse proxies compress.
+        printf '.jsonl:text/plain; charset=utf-8\n.json:application/json\n'
         if [ -n "${STATS_ALLOW:-}" ]; then
             for entry in ${STATS_ALLOW//,/ }; do
                 printf 'A:%s\n' "$entry"
@@ -374,14 +385,21 @@ start_stats() {
 }
 start_stats || echo "WARNING: the stats page didn't start. The room runs without it."
 
-echo "Starting eden-room..."
-"${CMD[@]}" &
-EDEN_PID=$!
+status=0
+if [ -z "$STOP_ASKED" ]; then
+    echo "Starting eden-room..."
+    "${CMD[@]}" &
+    EDEN_PID=$!
+    # A stop signal can come while the room starts, before cleanup() knows its PID.
+    if [ -n "$STOP_ASKED" ] && [ -z "$ROOM_STATUS" ]; then
+        cleanup
+    fi
 
-set +e
-wait "$EDEN_PID"
-status=$?
-set -e
+    set +e
+    wait "$EDEN_PID"
+    status=$?
+    set -e
+fi
 # A shutdown signal interrupts the wait above (status 143); cleanup() waited
 # for the room itself and kept its real exit status.
 if [ -n "$ROOM_STATUS" ]; then

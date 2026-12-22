@@ -15,6 +15,9 @@ Packets:
 
 - Empty packets, and join, game info, chat, kick, ban and unban packets
   that end before their last field, are dropped with a warning.
+- Game info above 640 bytes is dropped: the room sends a game's name to
+  every member each time its member list changes. A title's own name
+  takes up to 512 bytes and its version up to 16.
 - Proxy and LDN packets must hold their whole header (17 and 11 bytes)
   and are dropped above 1536 bytes. Nintendo's Pia sends at most about
   1472 bytes of UDP payload, plus up to 21 bytes of room header, so real
@@ -22,12 +25,17 @@ Packets:
 - EDEN_ROOM_RELAY_BUDGET_KBPS (default 0 = off) limits how many relay
   bytes per second one member may send.
 - An exception in a handler is logged and the room carries on.
+- A warning that a client can cause is logged once a minute at most,
+  with the number of times it happened since.
 
 Admission:
 
-- Proxy and LDN packets are relayed only for members. Eden relays them
-  for any connected peer, so a client could skip the join request and
-  with it the password, ban and capacity checks.
+- Until a peer is a member, everything but its join request is ignored.
+  Eden relays proxy and LDN packets for any connected peer, so a client
+  could skip the join request and with it the password, ban and capacity
+  checks.
+- A peer that is no member after 10 seconds is disconnected. It could
+  keep a slot for good.
 - A member that asks to join again on its connection is ignored. It was
   added to the list a second time, and one of the two entries stayed
   there after it left.
@@ -39,6 +47,9 @@ Admission:
   or 127/8) and have the nickname of the lobby account or of
   EDEN_ROOM_MOD_USERNAME. In Eden anyone with that nickname is one. A
   proxy that rewrites addresses to local ones defeats this.
+- The ban list is saved after every ban and unban when
+  EDEN_ROOM_BAN_LIST_FILE names its file. Eden saves it when the room
+  stops, so a power cut undid every ban since.
 
 Relay:
 
@@ -60,18 +71,27 @@ Relay:
 Logging (the labels are in logging.inc):
 
 - JOIN, LEAVE, KICK, BAN, CHAT and GAME lines. LEAVE sums up the
-  session: length, last game, RTT and how the connection felt.
+  session: length, last game, RTT and how the connection felt. Control
+  characters in chat and game names become spaces, so a line break can't
+  pass for a log line.
+- RTT is sampled every 5 seconds. A session's figure is the average, or
+  the RTT at the join when it was too short for a sample.
 - STAT has a member's raw figures, before the LEAVE line of a member
   that sent game packets.
 - A visit that ends within 3 seconds without a game, a game packet or a
   chat message is counted instead of logged. Tools that look whether a
   room is up do this, some every few minutes. One line a day, and one
-  when the room stops, says how many there were. So the JOIN line of a
+  when the room stops, says how many there were. For a public room, none
+  in a whole day is a warning: nobody could find it. The JOIN line of a
   member that does nothing at first comes 3 seconds late.
 - EDEN_ROOM_SESSIONS_FILE (default empty = off) gets a JSON line for
   every other finished session. It also gets {"on":"<UTC time>"} when
   the room starts and at every local midnight, which tells a day without
-  sessions from a day the room was off.
+  sessions from a day the room was off. After a day of 12 hours or more
+  the midnight line has that day's number of short checks ("checks").
+- EDEN_ROOM_NOW_FILE (default empty = off) has who is in the room, for
+  the stats page and for scripts that wait until it is empty. It is
+  written at every change and every minute, and removed at a stop.
 - EDEN_ROOM_DIAG_INTERVAL_SEC (default 0 = off) adds a DIAG report every
   that many seconds.
 
@@ -93,12 +113,12 @@ Tests: tests/test_room_protocol.py checks each of these over the ENet
 protocol, except the daily line at midnight.
 ---
  src/network/room.cpp    |   14 +-
- src/room_patch/room.inc | 1123 +++++++++++++++++++++++++++++++++++++++
- 2 files changed, 1133 insertions(+), 4 deletions(-)
+ src/room_patch/room.inc | 1311 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 1321 insertions(+), 4 deletions(-)
  create mode 100644 src/room_patch/room.inc
 
 diff --git a/src/network/room.cpp b/src/network/room.cpp
-index 6776f7b3085f2502803764b8e15eeb587bfe86d3..cf796e2b64b6a930e81255f5db10e8c2dc05fdce 100644
+index 6776f7b3085f2502803764b8e15eeb587bfe86d3..90d28bbdbcc2475bc364fabd02c0b847359b6a02 100644
 --- a/src/network/room.cpp
 +++ b/src/network/room.cpp
 @@ -12,6 +12,7 @@ module;
@@ -148,7 +168,7 @@ index 6776f7b3085f2502803764b8e15eeb587bfe86d3..cf796e2b64b6a930e81255f5db10e8c2
      enet_host_flush(server);
  
 -    LOG_INFO(Network, "{}: {}", sending_member->nickname, message);
-+    LOG_INFO(Network, "CHAT {}: {}", sending_member->nickname, message);
++    LOG_INFO(Network, "CHAT {}: {}", sending_member->nickname, OneLine(message));
  }
  
  void Room::RoomImpl::HandleGameInfoPacket(const ENetEvent* event) {
@@ -173,10 +193,10 @@ index 6776f7b3085f2502803764b8e15eeb587bfe86d3..cf796e2b64b6a930e81255f5db10e8c2
  
 diff --git a/src/room_patch/room.inc b/src/room_patch/room.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1af3b2540
+index 0000000000000000000000000000000000000000..a6e9f246cca4e47a87f47967e848b5202e0da3e4
 --- /dev/null
 +++ b/src/room_patch/room.inc
-@@ -0,0 +1,1123 @@
+@@ -0,0 +1,1311 @@
 +// The room for players on the internet: packet checks, admission, relay settings, logging and
 +// diagnostics on top of Eden's room.cpp, which includes this inside Room::RoomImpl. It uses Eden's
 +// members and message handlers directly; Eden's code calls into it at the lines marked
@@ -211,6 +231,10 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +    /// 1472 bytes and the room's header adds up to 21, so this passes real game traffic while
 +    /// bounding what one packet can make the room broadcast.
 +    static constexpr std::size_t MaxRelayPayloadSize = 1536;
++
++    /// Largest game info packet. A title's own name takes up to 512 bytes and its version up to 16;
++    /// the room sends both to every member each time its member list changes.
++    static constexpr std::size_t MaxGameInfoSize = 640;
 +
 +    /// RFC 1918 private networks and loopback: the only addresses that may hold moderator rights.
 +    static bool IsLocalAddress(const ENetAddress& address) {
@@ -313,6 +337,25 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +        return std::format("{}h{:02d}m", secs / 3600, (secs % 3600) / 60);
 +    }
 +
++    /// `text` for the log. A line break in a chat message or a game name could pass for a log line
++    /// of its own, so control characters become spaces.
++    static std::string OneLine(std::string text) {
++        std::replace_if(
++            text.begin(), text.end(),
++            [](char c) { return static_cast<unsigned char>(c) < 0x20 || c == 0x7F; }, ' ');
++        return text;
++    }
++
++    /// Writes a small file in one step: a reader never sees half of it, and a room that dies while
++    /// writing leaves the old one.
++    static bool ReplaceFile(const std::string& path, const std::string& text) {
++        const std::string fresh = path + ".new";
++        std::ofstream out(fresh, std::ios::binary | std::ios::trunc);
++        out << text;
++        out.close();
++        return !out.fail() && std::rename(fresh.c_str(), path.c_str()) == 0;
++    }
++
 +    static u32 Milliseconds(std::chrono::steady_clock::duration duration) {
 +        return static_cast<u32>(
 +            std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
@@ -347,6 +390,14 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +    /// File that gets one JSON line per finished session (EDEN_ROOM_SESSIONS_FILE, empty = off).
 +    const std::string sessions_file = EnvString("EDEN_ROOM_SESSIONS_FILE");
 +    bool sessions_file_failed{false}; ///< Warned once that sessions_file can't be written
++    /// File that says who is in the room now (EDEN_ROOM_NOW_FILE, empty = off).
++    const std::string now_file = EnvString("EDEN_ROOM_NOW_FILE");
++    std::string now_players; ///< The players in now_file
++    std::chrono::steady_clock::time_point now_checked{};
++    std::chrono::steady_clock::time_point now_written{};
++    /// File the ban list is saved to as soon as it changes (EDEN_ROOM_BAN_LIST_FILE, empty = off).
++    const std::string ban_list_file = EnvString("EDEN_ROOM_BAN_LIST_FILE");
++    std::string saved_bans; ///< What SaveBans wrote last
 +
 +    /// A visit that ends within this time without a game, a game packet or a chat message is a
 +    /// short check: a tool that looks whether the room is up, some every few minutes. They are
@@ -366,6 +417,20 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +    std::unordered_map<u32, std::chrono::steady_clock::time_point> last_join_attempt;
 +    static constexpr auto JoinRateLimit = std::chrono::seconds(1);
 +    static constexpr auto JoinRateLimitPruneAge = std::chrono::minutes(10);
++
++    /// Connections that have not asked to join yet. Eden's client asks at once; without a limit,
++    /// connections that never do could take every slot of the room.
++    std::unordered_map<ENetPeer*, std::chrono::steady_clock::time_point> newcomers;
++    static constexpr auto JoinLimit = std::chrono::seconds(10);
++
++    /// Warnings about packets and connections, by text. Anyone can cause them, as often as they
++    /// like, so each kind is logged at most once every ComplaintInterval.
++    struct Complaint {
++        std::chrono::steady_clock::time_point logged{};
++        u32 more{}; ///< Not logged since
++    };
++    std::unordered_map<std::string, Complaint> complaints;
++    static constexpr auto ComplaintInterval = std::chrono::minutes(1);
 +
 +    /// What the room can see of a member's game packets on their way to it. Eden clients send
 +    /// everything reliably on one ENet channel, so when a datagram from a member is lost, ENet
@@ -421,13 +486,18 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +        }
 +    };
 +
++    static constexpr auto PingSampleInterval = std::chrono::seconds(5);
++    std::chrono::steady_clock::time_point pings_sampled{};
++
 +    /// Per member: STAT's figures, and what DIAG reports. ENet resets a peer (RTT back to
-+    /// 500 ms) before it reports the disconnect, so RTT is kept from the join and from DIAG
-+    /// samples. Room thread only.
++    /// 500 ms) before it reports the disconnect, so RTT is kept from the join and then from a
++    /// sample every PingSampleInterval. Room thread only.
 +    struct PeerSnapshot {
 +        u32 join_rtt{500};
 +        u32 last_rtt{500};
 +        u32 peak_rtt{500};
++        u64 rtt_sum{}; ///< Of the samples after the join
++        u32 rtt_samples{};
 +        std::chrono::steady_clock::time_point join_time{};
 +        std::string ip;
 +        std::string nickname;
@@ -448,6 +518,12 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +        std::string current_game;
 +        u64 current_game_id{};
 +        std::chrono::steady_clock::time_point game_since{};
++
++        /// The member's usual RTT: the average over the session, or the one at the join when it was
++        /// too short for a sample.
++        u32 Ping() const {
++            return rtt_samples > 0 ? static_cast<u32>(rtt_sum / rtt_samples) : join_rtt;
++        }
 +
 +        /// Adds the time since game_since to the current game, then switches to `name`.
 +        void SwitchGame(const std::string& name, u64 id,
@@ -533,7 +609,10 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +                RecordSession(snapshot);
 +            }
 +            peer_snapshots.clear();
-+            LogShortChecks();
++            LogShortChecks(false);
++            if (!now_file.empty()) {
++                std::remove(now_file.c_str()); // No file: no room
++            }
 +            SendCloseMessage();
 +        });
 +    }
@@ -560,21 +639,47 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +                Announce(snapshot);
 +            }
 +        }
++        DropLateNewcomers(now);
++        SamplePings(now);
 +        if (std::chrono::system_clock::now() >= next_day) {
-+            LogShortChecks();
-+            StartDay();
++            const auto checks = LongDay() ? std::optional(short_checks) : std::nullopt;
++            LogShortChecks(true);
++            StartDay(checks);
 +        }
++        WriteNow(now);
 +        MaybeLogRelayDiagnostics();
 +    }
 +
 +    void Dispatch(const ENetEvent& event) {
-+        if (event.type == ENET_EVENT_TYPE_DISCONNECT) {
++        if (event.type == ENET_EVENT_TYPE_CONNECT) {
++            newcomers[event.peer] = std::chrono::steady_clock::now();
++        } else if (event.type == ENET_EVENT_TYPE_DISCONNECT) {
 +            OnDisconnect(event.peer);
 +        } else if (event.type == ENET_EVENT_TYPE_RECEIVE) {
 +            const std::unique_ptr<ENetPacket, void (*)(ENetPacket*)> owner{
 +                event.packet, [](ENetPacket* packet) { enet_packet_destroy(packet); }};
 +            OnPacket(&event);
 +        }
++    }
++
++    /// Logs a warning anyone can cause, at most once every ComplaintInterval for each `what`.
++    void Complain(const std::string& what, const std::string& detail = {}) {
++        const auto now = std::chrono::steady_clock::now();
++        const auto [entry, first] = complaints.try_emplace(what);
++        Complaint& complaint = entry->second;
++        if (!first && now - complaint.logged < ComplaintInterval) {
++            ++complaint.more;
++            return;
++        }
++        std::string line = what;
++        if (!detail.empty()) {
++            line += std::format(" ({})", detail);
++        }
++        if (complaint.more > 0) {
++            line += std::format(", {} more since the last one", complaint.more);
++        }
++        LOG_WARNING(Network, "{}", line);
++        complaint = Complaint{now, 0};
 +    }
 +
 +    bool IsMember(const ENetPeer* peer) const {
@@ -600,6 +705,9 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +            break;
 +        }
 +        case IdSetGameInfo: { // Name, title ID, version
++            if (event->packet->dataLength > MaxGameInfoSize) {
++                return "Dropping oversized game info packet";
++            }
 +            u64 id;
 +            packet.Read(text).Read(id).Read(text);
 +            complaint = "Dropping malformed game info packet";
@@ -629,21 +737,24 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +
 +    void OnPacket(const ENetEvent* event) {
 +        if (event->packet->dataLength == 0) {
-+            LOG_WARNING(Network, "Dropping empty room packet");
++            Complain("Dropping empty room packet");
 +            return;
 +        }
 +        const u8 type = event->packet->data[0];
++        // An ENet connection is not room admission: until a peer has passed the password, ban and
++        // capacity checks, only its request to join counts.
++        const bool is_member = IsMember(event->peer);
++        if (!is_member && type != IdJoinRequest) {
++            return;
++        }
 +        if (const char* complaint = Malformed(event)) {
-+            LOG_WARNING(Network, "{}", complaint);
++            Complain(complaint);
 +            if (type == IdJoinRequest) {
 +                enet_peer_disconnect_later(event->peer, 0);
 +            }
 +            return;
 +        }
-+        // An ENet connection is not room admission: gameplay is relayed only for peers that passed
-+        // the password, ban and capacity checks.
-+        const bool is_member = IsMember(event->peer);
-+        if (is_member && (type == IdProxyPacket || type == IdLdnPacket || type == IdChatMessage)) {
++        if (type == IdProxyPacket || type == IdLdnPacket || type == IdChatMessage) {
 +            if (const auto it = peer_snapshots.find(event->peer); it != peer_snapshots.end()) {
 +                Announce(it->second); // It takes part: no short check
 +            }
@@ -658,9 +769,7 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +            break;
 +        case IdProxyPacket:
 +        case IdLdnPacket:
-+            if (is_member) {
-+                Relay(event, type == IdLdnPacket);
-+            }
++            Relay(event, type == IdLdnPacket);
 +            break;
 +        case IdSetGameInfo:
 +            HandleGameInfoPacket(event);
@@ -673,9 +782,11 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +            break;
 +        case IdModBan:
 +            HandleModBanPacket(event);
++            SaveBans();
 +            break;
 +        case IdModUnban:
 +            HandleModUnbanPacket(event);
++            SaveBans();
 +            break;
 +        case IdModGetBanList:
 +            HandleModGetBanListPacket(event);
@@ -687,6 +798,19 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +
 +    // ---- Joining and leaving
 +
++    /// Ends connections that have not become a member within JoinLimit. That includes a rejected
++    /// one that doesn't let go.
++    void DropLateNewcomers(std::chrono::steady_clock::time_point now) {
++        std::erase_if(newcomers, [&](const auto& newcomer) {
++            if (now - newcomer.second < JoinLimit) {
++                return false;
++            }
++            Complain("Disconnecting a client that did not join in time");
++            enet_peer_disconnect(newcomer.first, 0);
++            return true;
++        });
++    }
++
 +    void OnJoinRequest(const ENetEvent* event) {
 +        ENetPeer* const peer = event->peer;
 +        const auto now = std::chrono::steady_clock::now();
@@ -695,7 +819,7 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +        });
 +        const auto [attempt, first] = last_join_attempt.try_emplace(peer->address.host, now);
 +        if (!first && now - attempt->second < JoinRateLimit) {
-+            LOG_WARNING(Network, "Rate limiting join request");
++            Complain("Rate limiting join request");
 +            enet_peer_disconnect_later(peer, 0);
 +            return;
 +        }
@@ -718,6 +842,7 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +            enet_peer_disconnect_later(peer, 0);
 +            return;
 +        }
++        newcomers.erase(peer);
 +        TunePeer(peer);
 +        std::array<char, 256> ip{};
 +        enet_address_get_host_ip(&peer->address, ip.data(), ip.size() - 1);
@@ -747,6 +872,7 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +    }
 +
 +    void OnDisconnect(ENetPeer* peer) {
++        newcomers.erase(peer);
 +        relay_budget.erase(peer);
 +        std::string left; // The LEAVE line, without the number of members
 +        // A kicked or banned member is already off the member list, but its snapshot remains.
@@ -766,11 +892,22 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +        }
 +    }
 +
-+    void LogShortChecks() {
-+        if (short_checks > 0) {
-+            char day[32]{};
-+            const std::tm local = LocalTime(day_start);
-+            std::strftime(day, sizeof(day), "%a %d %b %Y", &local);
++    /// Whether the room has been on long enough today for its number of short checks to mean
++    /// something. A room in the public lobby gets some every few minutes, so none at all means that
++    /// nobody could find it.
++    bool LongDay() const {
++        return std::chrono::system_clock::now() - day_start > std::chrono::hours(12);
++    }
++
++    /// Logs the number of short checks since day_start.
++    void LogShortChecks(bool day_over) {
++        char day[32]{};
++        const std::tm local = LocalTime(day_start);
++        std::strftime(day, sizeof(day), "%a %d %b %Y", &local);
++        if (day_over && short_checks == 0 && LongDay() &&
++            !room_information.host_username.empty()) {
++            LOG_WARNING(Network, "No short checks on {}: was the room in the public lobby?", day);
++        } else if (day_over || short_checks > 0) {
 +            LOG_INFO(Network, "{} short check{} on {} (visits under {} seconds without a game)",
 +                     short_checks, short_checks == 1 ? "" : "s", day, ShortVisit.count());
 +        }
@@ -778,8 +915,9 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +    }
 +
 +    /// Notes in the sessions file that the room is on today: at its start and at every local
-+    /// midnight, so that a day without sessions can be told from a day the room was off.
-+    void StartDay() {
++    /// midnight, so that a day without sessions can be told from a day the room was off. After a
++    /// LongDay the note also has that day's number of short checks.
++    void StartDay(std::optional<u32> checks = {}) {
 +        day_start = std::chrono::system_clock::now();
 +        std::tm midnight = LocalTime(day_start);
 +        midnight.tm_mday += 1;
@@ -789,7 +927,8 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +        if (next_day <= day_start) { // A clock change skips this midnight
 +            next_day = day_start + std::chrono::hours(24);
 +        }
-+        WriteSessionsLine(std::format("{{\"on\":{}}}", JsonTime(day_start)));
++        WriteSessionsLine(std::format("{{\"on\":{}{}}}", JsonTime(day_start),
++                                      checks ? std::format(",\"checks\":{}", *checks) : ""));
 +    }
 +
 +    /// Hook in SendStatusMessage, which holds member_mutex: logs the message as room activity.
@@ -844,10 +983,10 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +        } else if (unknown) {
 +            LOG_INFO(Network, "GAME {} is playing an unknown game", member.nickname);
 +        } else if (game.version.empty()) {
-+            LOG_INFO(Network, "GAME {} is playing {}", member.nickname, game.name);
++            LOG_INFO(Network, "GAME {} is playing {}", member.nickname, OneLine(game.name));
 +        } else {
-+            LOG_INFO(Network, "GAME {} is playing {} ({})", member.nickname, game.name,
-+                     game.version);
++            LOG_INFO(Network, "GAME {} is playing {} ({})", member.nickname, OneLine(game.name),
++                     OneLine(game.version));
 +        }
 +        if (!game.name.empty() && !unknown) {
 +            snapshot.game = game.name;
@@ -856,6 +995,33 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +            snapshot.SwitchGame(game.name, game.id, std::chrono::steady_clock::now());
 +        }
 +        return true;
++    }
++
++    /// Saves the ban list when it changed, in the format of Eden's SaveBanList. Eden saves it only
++    /// when the room stops, so a power cut undid every ban since.
++    void SaveBans() {
++        if (ban_list_file.empty()) {
++            return;
++        }
++        std::string bans = "YuzuRoom-BanList-1\n";
++        {
++            std::lock_guard lock(ban_list_mutex);
++            for (const auto& nickname : username_ban_list) {
++                bans += nickname + "\n";
++            }
++            bans += "\n";
++            for (const auto& ip : ip_ban_list) {
++                bans += ip + "\n";
++            }
++        }
++        if (bans == saved_bans) {
++            return;
++        }
++        if (ReplaceFile(ban_list_file, bans)) {
++            saved_bans = std::move(bans);
++        } else {
++            Complain("Can't save the ban list");
++        }
 +    }
 +
 +    /// Hook in HasModPermission: moderator rights only on the local network, for the lobby account
@@ -891,12 +1057,14 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +        const std::size_t size = event->packet->dataLength;
 +        if (size < header_size) {
 +            ++relay_counters.drop_malformed;
-+            LOG_WARNING(Network, "Dropping malformed {} packet ({} bytes)", kind, size);
++            Complain(std::format("Dropping malformed {} packet", kind),
++                     std::format("{} bytes", size));
 +            return false;
 +        }
 +        if (size > MaxRelayPayloadSize) {
 +            ++relay_counters.drop_oversize;
-+            LOG_WARNING(Network, "Dropping oversized {} packet ({} bytes)", kind, size);
++            Complain(std::format("Dropping oversized {} packet", kind),
++                     std::format("{} bytes", size));
 +            return false;
 +        }
 +        if (relay_budget_bytes != 0) {
@@ -909,8 +1077,7 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +            budget.bytes += size;
 +            if (budget.bytes > relay_budget_bytes) {
 +                if (budget.bytes - size <= relay_budget_bytes) {
-+                    LOG_WARNING(Network, "Relay budget exceeded, dropping {} packets for up to 1s",
-+                                kind);
++                    Complain(std::format("Relay budget exceeded, dropping {} packets", kind));
 +                }
 +                ++relay_counters.drop_budget;
 +                return false;
@@ -1055,6 +1222,21 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +        }
 +    }
 +
++    void SamplePings(std::chrono::steady_clock::time_point now) {
++        if (now - pings_sampled < PingSampleInterval) {
++            return;
++        }
++        pings_sampled = now;
++        for (auto& [peer, snapshot] : peer_snapshots) {
++            if (peer->state == ENET_PEER_STATE_CONNECTED) {
++                snapshot.last_rtt = peer->roundTripTime;
++                snapshot.peak_rtt = (std::max)(snapshot.peak_rtt, snapshot.last_rtt);
++                snapshot.rtt_sum += snapshot.last_rtt;
++                ++snapshot.rtt_samples;
++            }
++        }
++    }
++
 +    /// The STAT line. A member who never sent a game packet (a lobby probe, or someone idling in
 +    /// the room) gets none: its figures would be the starting values.
 +    void LogSessionStats(ENetPeer* client, const std::string& ip,
@@ -1085,9 +1267,9 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +            return summary + ", didn't play";
 +        }
 +        if (!snapshot.game.empty()) {
-+            summary += std::format(" · played {}", snapshot.game);
++            summary += std::format(" · played {}", OneLine(snapshot.game));
 +        }
-+        summary += std::format(" · ping {}ms", snapshot.last_rtt);
++        summary += std::format(" · ping {}ms", snapshot.Ping());
 +        const auto rating = snapshot.session.Rating(
 +            std::chrono::duration_cast<std::chrono::seconds>(length).count());
 +        if (!rating.empty()) {
@@ -1122,7 +1304,7 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +            JsonString(snapshot.nickname), JsonString(snapshot.ip), JsonTime(snapshot.joined),
 +            JsonTime(std::chrono::system_clock::now()), secs, JsonString(snapshot.ended),
 +            stats.packets >= UplinkStats::PlayedMinimum ? "true" : "false", games,
-+            snapshot.last_rtt, snapshot.peak_rtt, JsonString(stats.Rating(secs)), stats.packets,
++            snapshot.Ping(), snapshot.peak_rtt, JsonString(stats.Rating(secs)), stats.packets,
 +            stats.holds, stats.hold_ms, stats.hold_max_ms, stats.gaps, stats.gap_max_ms));
 +    }
 +
@@ -1137,6 +1319,35 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +        if (!out && !sessions_file_failed) {
 +            sessions_file_failed = true;
 +            LOG_WARNING(Network, "Can't write the sessions file {}", sessions_file);
++        }
++    }
++
++    /// Writes who is in the room to now_file, for the stats page and for scripts that wait until
++    /// the room is empty: when it changes, and every minute so that an old file shows as old.
++    void WriteNow(std::chrono::steady_clock::time_point now) {
++        if (now_file.empty() || now - now_checked < std::chrono::seconds(1)) {
++            return;
++        }
++        now_checked = now;
++        std::string players;
++        for (const auto& [peer, snapshot] : peer_snapshots) {
++            if (snapshot.announced) {
++                players += std::format(
++                    "{}{{\"name\":{},\"joined\":{},\"game\":{}}}", players.empty() ? "" : ",",
++                    JsonString(snapshot.nickname), JsonTime(snapshot.joined),
++                    JsonString(snapshot.current_game));
++            }
++        }
++        if (players == now_players && now - now_written < std::chrono::minutes(1)) {
++            return;
++        }
++        const std::string at = JsonTime(std::chrono::system_clock::now());
++        if (ReplaceFile(now_file,
++                        std::format("{{\"at\":{},\"players\":[{}]}}\n", at, players))) {
++            now_players = std::move(players);
++            now_written = now;
++        } else {
++            Complain("Can't write who is in the room");
 +        }
 +    }
 +
@@ -1169,8 +1380,7 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +        relay_counters_last = total;
 +        const bool game_active = window.proxy_packets > 0;
 +
-+        // Sample every member's RTT for this report and for its STAT line, and collect what each
-+        // member's stream to the room did in this window.
++        // Collect every member's RTT now and what its stream to the room did in this window.
 +        u32 members_n = 0;
 +        u32 rtt_min = 0;
 +        u32 rtt_max = 0;
@@ -1195,8 +1405,6 @@ index 0000000000000000000000000000000000000000..55bc3deb205646613c880e097269dbe1
 +                    continue;
 +                }
 +                auto& snapshot = it->second;
-+                snapshot.last_rtt = rtt;
-+                snapshot.peak_rtt = (std::max)(snapshot.peak_rtt, rtt);
 +                const UplinkStats& stats = snapshot.window;
 +                all.holds += stats.holds;
 +                all.hold_ms += stats.hold_ms;

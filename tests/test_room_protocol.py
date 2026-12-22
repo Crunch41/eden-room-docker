@@ -12,13 +12,16 @@ limiting, a member that joins twice, local moderator rights, packet validation, 
 for byte, including to unknown addresses, and the delivery each kind of packet gets), the
 console log labels, short checks (counted, not logged one by one), the sessions file, DIAG
 (including what it sees of a member whose packets to the room are delayed, lost and paused),
-the one line --version prints, and a clean SIGTERM stop.
+the ping of a session (also with DIAG off), who is in the room now, bans and the ban list, the
+other relay modes and limits, connections that never join, the one line --version prints, and a
+clean SIGTERM stop.
 
 Public rooms use a stand-in lobby, which the image reaches through host.docker.internal. The
 room is stopped while it registers or unregisters, also with a lobby that is slow to answer,
 and must save its ban list first and log no error (the stand-in answers the DELETE like the
 real lobby). Its updates must list players in the lobby's format, it must keep trying when the
-first registration fails, and it must register again when the lobby has dropped it (404).
+first registration fails, and it must register again when the lobby has dropped it (404) or
+leaves an update unanswered.
 
 With --binary, a room whose log can't be written is stopped too. --stress runs unsequenced
 relay with fragmenting packets while members join, leave, vanish and time out, then stops the
@@ -59,7 +62,8 @@ ROOM_ENV = {
 JOIN_REQUEST, JOIN_SUCCESS, ROOM_INFORMATION, SET_GAME_INFO, PROXY_PACKET = 1, 2, 3, 4, 5
 LDN_PACKET, CHAT_MESSAGE, NAME_COLLISION, VERSION_MISMATCH, WRONG_PASSWORD = 6, 7, 8, 10, 11
 ROOM_IS_FULL = 13
-MOD_KICK, MOD_PERMISSION_DENIED, JOIN_SUCCESS_AS_MOD = 17, 22, 24
+HOST_BANNED, MOD_KICK, MOD_BAN, MOD_UNBAN = 16, 17, 18, 19
+MOD_PERMISSION_DENIED, JOIN_SUCCESS_AS_MOD = 22, 24
 NETWORK_VERSION = 1
 # ENetPacketFlag of a received packet: how the room sent it
 RELIABLE, UNSEQUENCED, UNRELIABLE_FRAGMENT = 1, 2, 8
@@ -209,8 +213,9 @@ class Room:
              "--max-members", str(self.max_members), "--bind-address", "127.0.0.1", "--password", PASSWORD,
              "--preferred-game", "Any Game", "--preferred-game-id", "0", "--ban-list-file", str(ban_list),
              *self.extra_args],
-            env={**os.environ, "EDEN_ROOM_SESSIONS_FILE": str(self.temp / "sessions.jsonl"), **self.env,
-                 "HOME": str(self.temp)},
+            env={**os.environ, "EDEN_ROOM_SESSIONS_FILE": str(self.temp / "sessions.jsonl"),
+                 "EDEN_ROOM_NOW_FILE": str(self.temp / "now.json"), "EDEN_ROOM_BAN_LIST_FILE": str(ban_list),
+                 **self.env, "HOME": str(self.temp)},
             stdin=subprocess.DEVNULL, stdout=self.log, stderr=subprocess.STDOUT, preexec_fn=self.preexec_fn)
         return "127.0.0.1", port
 
@@ -225,11 +230,12 @@ class Room:
         return (self.temp / "room.log").read_bytes().decode(errors="replace")
 
     def stop(self):
-        """Stop with SIGTERM; True when the room shut down by itself within 10 seconds."""
+        """Stop with SIGTERM; True when the room shut down by itself within 10 seconds, with exit
+        code 0."""
         if self.args.image:
             subprocess.run(["docker", "stop", "--time", "10", self.name], check=True,
                            stdout=subprocess.DEVNULL, timeout=60)
-            return self.inspect()["State"]["ExitCode"] != 137
+            return self.inspect()["State"]["ExitCode"] == 0
         self.process.send_signal(signal.SIGTERM)
         try:
             return self.process.wait(timeout=10) == 0
@@ -238,20 +244,37 @@ class Room:
 
     IMAGE_BAN_LIST = "/home/eden/.local/share/eden-room/ban_list.txt"
     IMAGE_SESSIONS = "/home/eden/.local/share/eden-room/sessions.jsonl"
+    IMAGE_NOW = "/tmp/eden-room-now.json"
+
+    def read(self, name, image_path):
+        """A file the room writes, or None if there is none."""
+        if self.args.image:  # docker cp writes a tar, and also reads a stopped container
+            copied = subprocess.run(["docker", "cp", f"{self.name}:{image_path}", "-"],
+                                    capture_output=True, timeout=30)
+            if copied.returncode != 0:
+                return None
+            with tarfile.open(fileobj=io.BytesIO(copied.stdout)) as tar:
+                return tar.extractfile(tar.getmembers()[0]).read().decode()
+        path = self.temp / name
+        return path.read_text(encoding="utf-8") if path.exists() else None
 
     def records(self):
         """The sessions file's lines (one JSON object each), or [] if there is no file."""
-        if self.args.image:  # docker cp writes a tar, and also reads a stopped container
-            copied = subprocess.run(["docker", "cp", f"{self.name}:{self.IMAGE_SESSIONS}", "-"],
-                                    capture_output=True, timeout=30)
-            if copied.returncode != 0:
-                return []
-            with tarfile.open(fileobj=io.BytesIO(copied.stdout)) as tar:
-                text = tar.extractfile(tar.getmembers()[0]).read().decode()
-        else:
-            path = self.temp / "sessions.jsonl"
-            text = path.read_text(encoding="utf-8") if path.exists() else ""
+        text = self.read("sessions.jsonl", self.IMAGE_SESSIONS) or ""
         return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+    def now(self):
+        """Who is in the room, {player: game}, or None if there is no file."""
+        text = self.read("now.json", self.IMAGE_NOW)
+        return None if text is None else {p["name"]: p["game"] for p in json.loads(text)["players"]}
+
+    def bans(self):
+        """The nicknames and addresses in the ban list, as Eden reads it: a line that names the
+        format, the nicknames, an empty line, the addresses."""
+        magic, *lines = self.read("ban_list.txt", self.IMAGE_BAN_LIST).splitlines()
+        assert magic == "YuzuRoom-BanList-1", magic
+        gap = lines.index("")
+        return lines[:gap], lines[gap + 1:]
 
     def sessions(self):
         """The sessions file without the lines that note that the room is on."""
@@ -408,6 +431,8 @@ def run(args, temp):
             check("stats page served", "<title>Eden room stats</title>" in http_get("/")[1])
             check("stats page serves the sessions file",
                   wait(lambda: '"name":"generated-first"' in http_get("/data/sessions.jsonl")[1]))
+            check("stats page serves who is in the room now",
+                  wait(lambda: f'"name":"{MODERATOR}"' in http_get("/data/now.json")[1]))
             check("stats page serves nothing else from the volume",
                   all(http_get(path)[0] == 404 for path in
                       ("/data/ban_list.txt", "/data/", "/ban_list.txt", "/data/../data/sessions.jsonl.bak")))
@@ -442,6 +467,8 @@ def run(args, temp):
         log = room.output()
         check("a visit under 3 seconds without a game is not logged", "generated-visitor" not in log)
         check("a refused second join is not logged", "generated-ghost" not in log)
+        check("a kind of bad packet is logged once a minute at most",
+              log.count("Dropping malformed LDN packet") == 1 and log.count("Dropping oversized LDN packet") == 1)
         check("log counts the short checks", re.search(
             r" 1 short check on \w{3} \d\d \w{3} \d{4} \(visits under 3 seconds without a game\)", log) is not None)
         notes = [record["on"] for record in room.records() if "on" in record]
@@ -594,6 +621,174 @@ def uplink(args, temp):
         room.remove()
 
 
+def ping(args, temp):
+    """A session's ping is what it was while the member was in the room, not only at the join, also
+    with DIAG off. The way to the room gets 100 ms longer right after the join."""
+    room = Room(args, temp, env={**ROOM_ENV, "EDEN_ROOM_DIAG_INTERVAL_SEC": "0"})
+    link = client = None
+    try:
+        ip, port = room.start()
+        lib = load_enet()
+        time.sleep(2)
+        link = DelayLink(ip, port, 0.01)
+        address = Address(port=link.port)
+        assert lib.enet_address_set_host_ip(C.byref(address), b"127.0.0.1") == 0
+        client = Client(lib, address)
+
+        def pump(predicate, seconds):
+            end = time.monotonic() + seconds
+            while time.monotonic() < end and not predicate():
+                client.pump()
+                time.sleep(0.005)
+            return predicate()
+
+        assert pump(lambda: client.connected, 10), "ENet connection failed"
+        client.join("generated-ping")
+        assert pump(lambda: client.has(JOIN_SUCCESS), 5), "join failed"
+        link.delay = 0.11
+        pump(lambda: False, 17)  # three samples, 5 seconds apart
+        lib.enet_peer_disconnect(client.peer, 0)
+        lib.enet_host_flush(client.host)
+        assert pump(lambda: client.disconnected, 5), "disconnect failed"
+        time.sleep(0.5)
+        log = room.output()
+        joined = re.search(r"JOIN   generated-ping joined  1/2 · (\d+)ms", log)
+        session = next(iter(room.sessions()), {})
+        if not joined or not int(joined[1]) + 50 < session.get("ping_ms", 0) <= session.get("peak_ping_ms", 0):
+            print(log[-6000:], file=sys.stderr)
+            raise AssertionError(f"a session's ping is measured during the session: {session}")
+        return ["a session's ping is measured during the session, also with DIAG off"]
+    finally:
+        if client:
+            client.lib.enet_host_destroy(client.host)
+        if link:
+            link.close()
+        room.remove()
+
+
+class Table:
+    """A room and its clients, for tests that need a few members."""
+
+    def __init__(self, args, temp, env):
+        self.room = Room(args, temp, max_members=4, env={**ROOM_ENV, "EDEN_ROOM_DIAG_INTERVAL_SEC": "0", **env})
+        self.clients = []
+        self.results = []
+
+    def __enter__(self):
+        ip, port = self.room.start()
+        self.lib = load_enet()
+        self.address = Address(port=port)
+        assert self.lib.enet_address_set_host_ip(C.byref(self.address), ip.encode()) == 0
+        time.sleep(2)
+        return self
+
+    def __exit__(self, *failure):
+        for client in self.clients:
+            self.lib.enet_host_destroy(client.host)
+        self.room.remove()
+
+    def wait(self, predicate, seconds=5):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            for client in self.clients:
+                client.pump()
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def check(self, name, ok):
+        if not ok:
+            print(self.room.output()[-6000:], file=sys.stderr)
+            raise AssertionError(name)
+        self.results.append(name)
+
+    def connect(self):
+        client = Client(self.lib, self.address)
+        self.clients.append(client)
+        assert self.wait(lambda: client.connected, 10), "ENet connection failed"
+        return client
+
+    def join(self, nickname):
+        time.sleep(1.1)  # one join attempt per address per second
+        client = self.connect()
+        client.join(nickname)
+        joined = JOIN_SUCCESS_AS_MOD if nickname == MODERATOR else JOIN_SUCCESS
+        assert self.wait(lambda: client.has(joined)), f"{nickname} could not join"
+        return client
+
+
+def bans_and_now(args, temp):
+    """Bans must be in the ban list at once: Eden saved it only when the room stopped. The room also
+    says who is in it, and lets go of connections that never ask to join."""
+    with Table(args, temp, {}) as table:
+        room, check, wait = table.room, table.check, table.wait
+        check("nobody is in the room yet", wait(lambda: room.now() == {}, 5))
+        idle = table.connect()
+        idle.send(bytes([CHAT_MESSAGE]) + string("generated-outsider"))
+        started = time.monotonic()
+        moderator = table.join(MODERATOR)
+        member = table.join("generated-member")
+        member.send(bytes([SET_GAME_INFO]) + string("Generated game") + struct.pack("!Q", 1) + string("fixture"))
+        check("the room says who is in it, with their game",
+              wait(lambda: room.now() == {MODERATOR: "", "generated-member": "Generated game"}, 8))
+        member.send(bytes([CHAT_MESSAGE]) + string("generated\n[00:00:00] JOIN   forged"))
+        check("a line break in a chat message stays in its log line",
+              wait(lambda: "CHAT   generated-member: generated [00:00:00] JOIN   forged" in room.output()))
+        moderator.messages.clear()
+        member.send(bytes([SET_GAME_INFO]) + string("x" * 700) + struct.pack("!Q", 1) + string("fixture"))
+        check("oversized game info is dropped", not wait(lambda: moderator.has(ROOM_INFORMATION, b"x" * 700), 1))
+        check("a connection that never joins is ended after 10 seconds",
+              wait(lambda: idle.disconnected, 15) and time.monotonic() - started > 8
+              and not member.disconnected and not moderator.disconnected)
+        check("nothing it sent was passed on", "generated-outsider" not in room.output())
+
+        moderator.send(bytes([MOD_BAN]) + string("generated-member"))
+        check("moderator ban", wait(lambda: member.disconnected))
+        check("a ban is in the ban list at once",
+              wait(lambda: room.bans()[0] == ["generated-member"] and len(room.bans()[1]) == 1))
+        address = room.bans()[1][0]
+        time.sleep(1.1)
+        banned = table.connect()
+        banned.join("generated-banned")
+        check("a banned address can't join", wait(lambda: banned.has(HOST_BANNED) and banned.disconnected))
+        moderator.send(bytes([MOD_UNBAN]) + string(address))
+        moderator.send(bytes([MOD_UNBAN]) + string("generated-member"))
+        check("an unban leaves the ban list at once", wait(lambda: room.bans() == ([], [])))
+        table.join("generated-member")
+        check("the player can join again", wait(lambda: "generated-member" in (room.now() or {}), 8))
+        check("SIGTERM stops the room cleanly", room.stop())
+        if args.binary:  # the image's /tmp goes with the container
+            check("a stopped room says nothing about who is in it", room.now() is None)
+        return table.results
+
+
+def relay_settings(args, temp, mode, flags):
+    """The other two relay modes, with unknown addresses dropped and a limit on what one member may
+    relay."""
+    env = {"EDEN_ROOM_RELAY_MODE": mode, "EDEN_ROOM_UNKNOWN_IP_FALLBACK": "drop", "EDEN_ROOM_RELAY_BUDGET_KBPS": "4"}
+    with Table(args, temp, env) as table:
+        first, second = table.join("generated-first"), table.join("generated-other")
+        packet = proxy(b"\xff" * 4, UDP, 1, b"generated-game")
+        first.send(packet)
+        table.check(f"UDP proxy packet relayed {mode}",
+                    table.wait(lambda: packet in second.messages) and second.flags[packet] == flags)
+        first.send(ldn(b"\x01\x02\x03\x04", 0, b"generated-unknown-address"))
+        table.check(f"packet to an unknown address dropped ({mode} room, fallback drop)",
+                    not table.wait(lambda: second.has(LDN_PACKET), 1))
+        second.messages.clear()
+        for _ in range(12):  # 12 KB at once, with 4 allowed per second
+            first.send(proxy(b"\xff" * 4, UDP, 1, os.urandom(1000)))
+        table.wait(lambda: False, 0.5)
+        relayed = sum(1 for message in second.messages if message[0] == PROXY_PACKET)
+        table.check(f"relay limit holds ({mode} room): {relayed} of 12 packets relayed", 3 <= relayed <= 8)
+        table.wait(lambda: False, 1.1)
+        first.send(packet)
+        table.check(f"the limited member can send again a second later ({mode} room)",
+                    table.wait(lambda: packet in second.messages))
+        return table.results
+
+
 ROOM_PATH = "/lobby/generated-room-id-0123456789abcdef"
 # A player in a lobby update, as the real lobby accepts it: nickname, game name and id, and
 # username and avatarUrl only for players signed in to the lobby.
@@ -628,10 +823,11 @@ class Lobby:
     format is answered with 422 and kept in rejected. With drop_room_once, the first accepted
     update that lists a player is answered with 404, as when the lobby has dropped the room, and
     the room has to register again. The first registrations get first_replies, (status, content
-    type, body) each, and every registration is answered after register_delay seconds."""
+    type, body) each, and every registration is answered after register_delay seconds. The first
+    update is answered after first_update_delay seconds."""
 
     def __init__(self, delete_delay=1, for_container=False, drop_room_once=False, first_replies=(),
-                 register_delay=0):
+                 register_delay=0, first_update_delay=0):
         import http.server
         import threading
         lobby = self
@@ -643,6 +839,7 @@ class Lobby:
         self.unserved = []  # (method, path) of requests the real lobby would not serve
         self.drop_room_once = drop_room_once
         self.first_replies = list(first_replies)
+        self.first_update_delay = first_update_delay
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"  # the server ignores Expect under HTTP/1.0
@@ -694,6 +891,8 @@ class Lobby:
                     self.reply("text/plain", "404 page not found", status=404)
 
             def update(self, body):
+                delay, lobby.first_update_delay = lobby.first_update_delay, 0
+                time.sleep(delay)
                 try:
                     players = json.loads(body).get("players")
                     errors = [] if isinstance(players, list) else ["'players' missing or not a list"]
@@ -820,6 +1019,29 @@ def lobby_never_answers(args, temp):
             raise AssertionError("public room saves its ban list when stopped while registering")
         return ["public room stops cleanly within 10 seconds while registering",
                 "public room saves its ban list when stopped while registering"]
+    finally:
+        room.remove()
+        lobby.close()
+
+
+def lobby_ignores_an_update(args, temp):
+    """A room whose update the lobby never answers must give up on it after 30 seconds and register
+    again, so that it doesn't stay off the list."""
+    lobby = Lobby(for_container=bool(args.image), first_update_delay=60)
+    room = Room(args, temp, lobby=("generated", lobby))
+    try:
+        room.start()
+        end = time.monotonic() + 55
+        while time.monotonic() < end and not lobby.updates:
+            time.sleep(0.1)
+        log = room.output()
+        if lobby.requests.count(("POST", "/lobby")) != 2 or not lobby.updates or not room.running():
+            print(log[-6000:], file=sys.stderr)
+            raise AssertionError(f"public room registers again after an unanswered update: {lobby.requests}")
+        if "The lobby did not answer in time" not in log:
+            print(log[-6000:], file=sys.stderr)
+            raise AssertionError("the log says that the lobby did not answer")
+        return ["public room registers again when the lobby doesn't answer an update"]
     finally:
         room.remove()
         lobby.close()
@@ -1117,12 +1339,17 @@ def main():
     with tempfile.TemporaryDirectory(prefix="eden-protocol-") as temp:
         for name in uplink(args, temp):
             print("ok:", name)
+    for scenario in (ping, bans_and_now, lambda *a: relay_settings(*a, "sequenced", 0),
+                     lambda *a: relay_settings(*a, "reliable", RELIABLE)):
+        with tempfile.TemporaryDirectory(prefix="eden-protocol-") as temp:
+            for name in scenario(args, temp):
+                print("ok:", name)
     for delete_delay in (1, 25):
         with tempfile.TemporaryDirectory(prefix="eden-protocol-") as temp:
             for name in public_room(args, temp, delete_delay):
                 print("ok:", name)
-    for lobby_test in (lobby_first_registration_fails, lobby_never_answers, large_lobby_request,
-                       lobby_players_and_reregister):
+    for lobby_test in (lobby_first_registration_fails, lobby_never_answers, lobby_ignores_an_update,
+                       large_lobby_request, lobby_players_and_reregister):
         with tempfile.TemporaryDirectory(prefix="eden-protocol-") as temp:
             for name in lobby_test(args, temp):
                 print("ok:", name)

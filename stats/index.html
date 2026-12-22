@@ -86,12 +86,13 @@ a.p:hover { color: var(--accent); text-decoration: underline; }
       <label><input type="checkbox" id="bots"> show visits that didn't play</label>
     </div>
   </header>
+  <p id="status" class="muted" style="margin:0"></p>
   <div id="view"><p class="empty">Loading…</p></div>
 </main>
 <script>
 "use strict";
-const FILES = ["data/sessions.jsonl"];
-const state = { days: 30, bots: false, rows: [], on: [], allTop: false, nets: new Map() };
+const FILE = "data/sessions.jsonl", NOW = "data/now.json";
+const state = { days: 30, bots: false, rows: [], on: [], checks: new Map(), size: 0, updated: null, allTop: false, nets: new Map() };
 try { const saved = JSON.parse(localStorage.getItem("eden-stats") || "{}");
       if ([0, 7, 30].includes(saved.days)) state.days = saved.days; state.bots = !!saved.bots; } catch (e) {}
 
@@ -150,32 +151,76 @@ document.addEventListener("error", e => {
 function topGame(r) { return r.games.filter(g => g.name).sort((a, b) => b.seconds - a.seconds)[0]; }
 function gameCell(g, size) { return g ? `<span class="gn">${icon(g.id, size)}<span>${esc(gameName(g.name))}</span></span>` : ""; }
 
-async function load() {
-  const rows = [], on = [];
-  for (const file of FILES) {
-    let text = "";
-    try { const res = await fetch(file, { cache: "no-store" }); if (res.ok) text = await res.text(); } catch (e) {}
-    for (const line of text.split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        const r = JSON.parse(line);
-        // The room writes when it is on: at its start and at every midnight.
-        if (r.on) { const d = new Date(r.on); if (!isNaN(d)) on.push(d); continue; }
-        r.joinedAt = new Date(r.joined); r.leftAt = new Date(r.left);
-        if (isNaN(r.joinedAt) || isNaN(r.leftAt) || !r.name) continue;
-        r.games = Array.isArray(r.games) ? r.games : [];
-        r.pid = r.name + "\u0000" + network(r.ip);
-        rows.push(r);
-      } catch (e) {}
-    }
+// Reads the sessions file: all of it at first, then only what was added. A request for more starts at
+// the last byte read so far, a line break; if that is something else now, the file was replaced.
+// Returns whether anything changed, and throws when the file can't be read.
+async function readSessions() {
+  const get = async headers => {
+    const res = await fetch(FILE, { cache: "no-store", headers });
+    return { status: res.status, bytes: new Uint8Array(await res.arrayBuffer()) };
+  };
+  let got = state.size ? await get({ Range: `bytes=${state.size - 1}-` }) : null;
+  const more = got !== null && got.status === 206 && got.bytes[0] === 10;
+  if (!more && got?.status !== 200) got = await get({});
+  if (got.status === 404 && !state.size) got.bytes = new Uint8Array(); // Not written yet
+  else if (got.status !== 200 && got.status !== 206) throw new Error("HTTP " + got.status);
+  if (!more) Object.assign(state, { rows: [], on: [], checks: new Map(), size: 0 });
+  const bytes = more ? got.bytes.subarray(1) : got.bytes;
+  const end = bytes.lastIndexOf(10) + 1; // The room may be writing the last line right now
+  state.size += end;
+  addRecords(new TextDecoder().decode(bytes.subarray(0, end)));
+  return !more || end > 0;
+}
+
+function addRecords(text) {
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const r = JSON.parse(line);
+      // The room writes when it is on: at its start and at every midnight, then with the number of
+      // short checks (tools that look whether the room is up) in the day before.
+      if (r.on) {
+        const d = new Date(r.on);
+        if (isNaN(d)) continue;
+        state.on.push(d);
+        if (r.checks != null) state.checks.set(dayKey(new Date(d - DAY / 2)), r.checks);
+        continue;
+      }
+      r.joinedAt = new Date(r.joined); r.leftAt = new Date(r.left);
+      if (isNaN(r.joinedAt) || isNaN(r.leftAt) || !r.name) continue;
+      r.games = Array.isArray(r.games) ? r.games : [];
+      r.pid = r.name + "\u0000" + network(r.ip);
+      state.rows.push(r);
+    } catch (e) {}
   }
-  rows.sort((a, b) => a.leftAt - b.leftAt);
+  state.rows.sort((a, b) => a.leftAt - b.leftAt);
   const nets = new Map();
-  for (const r of rows) { if (!nets.has(r.name)) nets.set(r.name, new Set()); nets.get(r.name).add(network(r.ip)); }
+  for (const r of state.rows) { if (!nets.has(r.name)) nets.set(r.name, new Set()); nets.get(r.name).add(network(r.ip)); }
   state.nets = new Map([...nets].map(([n, s]) => [n, s.size]));
-  state.rows = rows;
-  state.on = on;
-  render();
+}
+
+// Who is in the room now, or "" when the room doesn't say. It writes the file at least once a minute.
+async function playersNow() {
+  try {
+    const res = await fetch(NOW, { cache: "no-store" });
+    if (!res.ok) return "";
+    const now = await res.json();
+    if (Date.now() - new Date(now.at) > 180000) return "";
+    return "In the room now: " + (now.players.map(p => esc(p.name) + (p.game ? ` (${esc(gameName(p.game))})` : "")).join(", ") || "nobody");
+  } catch (e) { return ""; }
+}
+
+async function load() {
+  let changed = false, problem = "";
+  try {
+    changed = await readSessions() || !state.updated || dayKey(state.updated) !== dayKey(new Date());
+    state.updated = new Date();
+  } catch (e) {
+    problem = state.updated ? `Couldn't refresh. These figures are from ${esc(when(state.updated))}.` : "Couldn't load the sessions. Trying again every minute.";
+  }
+  document.getElementById("status").innerHTML = [await playersNow(), problem && `<span class="warn">${problem}</span>`].filter(Boolean).join(" · ");
+  if (changed) render();
+  else if (!state.updated) document.getElementById("view").innerHTML = "";
 }
 
 function scope() {
@@ -188,15 +233,21 @@ function scope() {
   // Days the room was on. Older records don't say so, but they hold a session for every such day:
   // the short checks of tools that look whether the room is up, which are left out now.
   const recorded = new Set([...state.rows.map(r => r.joinedAt), ...state.on].map(dayKey));
-  return { from, to: now, rows, first, recorded };
+  // A room in the public lobby gets checks all day, so a day without any means nobody could find it.
+  const usual = [...state.checks.values()].some(n => n > 0);
+  const unfound = new Set([...state.checks].filter(([, n]) => usual && n === 0).map(([day]) => day));
+  return { from, to: now, rows, first, recorded, unfound };
 }
+
+// How much of a session is in the period: 1, or less when it began before.
+function part(r, sc) { return r.seconds > 0 ? Math.min(1, Math.max(0, (r.leftAt - sc.from) / 1000 / r.seconds)) : 1; }
 
 function summary(sc) {
   const ids = new Set(sc.rows.map(r => r.pid));
   const fresh = [...ids].filter(p => sc.first.get(p) >= sc.from).length;
-  const secs = sc.rows.reduce((a, r) => a + r.seconds, 0);
+  const secs = sc.rows.reduce((a, r) => a + r.seconds * part(r, sc), 0);
   const ev = [];
-  for (const r of sc.rows) { ev.push([r.joinedAt.getTime(), 1]); ev.push([r.leftAt.getTime(), -1]); }
+  for (const r of sc.rows) { ev.push([Math.max(r.joinedAt.getTime(), sc.from), 1]); ev.push([r.leftAt.getTime(), -1]); }
   ev.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   let cur = 0, peak = 0, peakAt = null;
   for (const [t, d] of ev) { cur += d; if (cur > peak) { peak = cur; peakAt = t; } }
@@ -214,13 +265,12 @@ function summary(sc) {
 function players(sc) {
   const by = new Map();
   for (const r of sc.rows) {
-    const p = by.get(r.pid) || { pid: r.pid, secs: 0, n: 0, pings: [], ratings: {}, games: new Map(), last: r.leftAt, unrecorded: 0 };
-    if (r.games_known === false) p.unrecorded++;
-    p.secs += r.seconds; p.n++; if (r.ping_ms != null) p.pings.push(r.ping_ms);
+    const p = by.get(r.pid) || { pid: r.pid, secs: 0, n: 0, pings: [], ratings: {}, games: new Map(), last: r.leftAt };
+    p.secs += r.seconds * part(r, sc); p.n++; if (r.ping_ms != null) p.pings.push(r.ping_ms);
     if (r.rating) p.ratings[r.rating] = (p.ratings[r.rating] || 0) + 1;
     if (r.played) for (const g of r.games) if (g.name && g.name !== "Unknown program") {
       const e = p.games.get(g.name) || { name: g.name, id: g.id, seconds: 0 };
-      e.seconds += g.seconds; if (g.id) e.id = g.id; p.games.set(g.name, e);
+      e.seconds += g.seconds * part(r, sc); if (g.id) e.id = g.id; p.games.set(g.name, e);
     }
     if (r.leftAt > p.last) p.last = r.leftAt;
     by.set(r.pid, p);
@@ -230,7 +280,7 @@ function players(sc) {
   const conn = p => ["connection good", "some lag spikes", "laggy connection"].filter(k => p.ratings[k])
     .map(k => `<span class="${ratingClass(k)}">${ratingShort(k)} ${p.ratings[k]}</span>`).join(" · ") || '<span class="faint">—</span>';
   const fav = p => { const e = [...p.games.values()].sort((a, b) => b.seconds - a.seconds)[0];
-    return e ? gameCell(e, 18) : p.unrecorded ? '<span class="faint">not recorded</span>' : '<span class="faint">—</span>'; };
+    return e ? gameCell(e, 18) : '<span class="faint">—</span>'; };
   const split = list.some(p => (state.nets.get(p.pid.split("\u0000")[0]) || 0) > 1);
   return `<div class="card"><h2>Most active players <span>by time played</span></h2><div class="scroll"><table class="cols">
     <colgroup><col style="width:21%"><col style="width:9%"><col style="width:9%"><col style="width:8%"><col style="width:19%"><col style="width:20%"><col style="width:14%"></colgroup>
@@ -243,14 +293,13 @@ function players(sc) {
 }
 
 function games(sc) {
-  const by = new Map(); let unknownSecs = 0;
+  const by = new Map();
   for (const r of sc.rows) {
     if (!r.played) continue;  // a game left running on a visit that sent no game traffic
-    if (r.games_known === false) { unknownSecs += r.seconds; continue; }
     for (const g of r.games) {
       if (!g.name) continue;
       const e = by.get(g.name) || { name: g.name, id: g.id, secs: 0, who: new Set() };
-      e.secs += g.seconds; e.who.add(r.pid); if (g.id) e.id = g.id; by.set(g.name, e);
+      e.secs += g.seconds * part(r, sc); e.who.add(r.pid); if (g.id) e.id = g.id; by.set(g.name, e);
     }
   }
   const list = [...by.values()].sort((a, b) => b.secs - a.secs).slice(0, 12);
@@ -259,8 +308,7 @@ function games(sc) {
     ${list.length ? `<div class="games">${list.map(g => `<div class="game">${icon(g.id, 36)}<div style="min-width:0;flex:1">
       <div class="gt">${esc(gameName(g.name))} <span class="muted">· ${g.who.size} player${g.who.size === 1 ? "" : "s"}</span></div>
       <div class="bar"><i style="width:${Math.max(1, 80 * g.secs / max).toFixed(1)}%"></i>${hours(g.secs)}h</div></div></div>`).join("")}</div>`
-      : unknownSecs ? "" : '<p class="muted">No games in this period.</p>'}
-    ${unknownSecs ? `<p class="${list.length ? "note" : "muted"}">${hours(unknownSecs)}h of play in this period has no game names (sessions imported from logs that did not keep them).</p>` : ""}</div>`;
+      : '<p class="muted">No games in this period.</p>'}</div>`;
 }
 
 function heat(sc) {
@@ -292,19 +340,18 @@ function perDay(sc) {
   for (let i = 0; i < n; i++) { const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i); days.set(dayKey(d), new Set()); order.push(d); }
   for (const r of sc.rows) { const s = days.get(dayKey(r.joinedAt)); if (s) s.add(r.pid); }
   const counts = order.map(d => days.get(dayKey(d)).size), max = Math.max(1, ...counts);
-  const gap = d => !sc.recorded.has(dayKey(d));
+  const gap = (d, i) => !counts[i] && (sc.unfound.has(dayKey(d)) ? "nobody could find the room" : sc.recorded.has(dayKey(d)) ? "" : "no records");
   const fmt = d => d.toLocaleDateString("en-AU", { day: "numeric", month: "short" });
   return `<div class="card"><h2>Players per day <span>most ${max}</span></h2><div class="days">
-    ${order.map((d, i) => gap(d) ? `<div class="gap" title="${fmt(d)}: no records"></div>`
+    ${order.map((d, i) => gap(d, i) ? `<div class="gap" title="${fmt(d)}: ${gap(d, i)}"></div>`
       : `<div title="${fmt(d)}: ${counts[i]} player${counts[i] === 1 ? "" : "s"}" style="height:${(100 * counts[i] / max).toFixed(1)}%"></div>`).join("")}
     </div><div class="hours" style="margin-left:0"><span>${order.length ? fmt(order[0]) : ""}</span><span>${order.length ? fmt(order[order.length - 1]) : ""}</span></div>
-    ${order.some(gap) ? '<p class="note">On striped days the room was off, or records had not started yet.</p>' : ""}</div>`;
+    ${order.some(gap) ? '<p class="note">On striped days the room was off or missing from the public lobby, or records had not started yet.</p>' : ""}</div>`;
 }
 
 function sessionRows(rows, sc, withName) {
   return rows.map(r => {
-    const game = r.games_known === false ? '<span class="faint">not recorded</span>'
-      : !r.played ? '<span class="muted">did not play</span>'
+    const game = !r.played ? '<span class="muted">did not play</span>'
       : gameCell(topGame(r), 18) || '<span class="faint">—</span>';
     const isNew = sc.first.get(r.pid) === r.joinedAt.getTime();
     const left = dayKey(r.leftAt) === dayKey(r.joinedAt) ? clock(r.leftAt) : when(r.leftAt);
@@ -370,7 +417,8 @@ function render() {
   document.querySelectorAll("[data-days]").forEach(b => b.classList.toggle("on", Number(b.dataset.days) === state.days));
   document.getElementById("bots").checked = state.bots;
   const view = document.getElementById("view");
-  const hash = decodeURIComponent(location.hash.replace(/^#/, ""));
+  let hash = "";
+  try { hash = decodeURIComponent(location.hash.replace(/^#/, "")); } catch (e) {} // A link cut off in a %xx
   if (hash.startsWith("p=")) { view.innerHTML = playerPage(hash.slice(2)); return; }
   const sc = scope();
   if (!state.rows.length) { view.innerHTML = '<p class="empty">No sessions yet. They appear here when players leave the room.</p>'; return; }
