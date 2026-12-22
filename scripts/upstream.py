@@ -32,12 +32,16 @@ from pathlib import Path
 CONFIG = Path("upstream.json")
 LABEL = "io.crunch41"
 # Files that never change what gets built: documentation, review notes, the
-# issue and review scripts, and the tests of the shared scripts.
+# issue and review scripts, and the tests. A push that only changes a test
+# doesn't build; the next build runs it.
 IGNORED = re.compile(
     r"(^|/)[^/]*\.md$|^docs/|^LICENSE(\.txt)?$|^\.gitattributes$|^\.gitignore$"
     r"|^patch-watch\.json$|^integrations/"
     r"|^scripts/(check-shared\.sh|issue\.sh|patch-watch\.py|retry\.sh|shared\.sha256)$"
-    r"|^tests/test_(patch_watch|shell_scripts|sync_upstream|upstream)\.py$")
+    r"|^(fork/)?tests/")
+SERIES = re.compile(r"^patches/v(\d+)/")  # the patches of one major version (patches.sh)
+# A name like v1.1.0-rc.1, for projects that don't mark those releases as pre-releases.
+UNFINISHED = re.compile(r"\d[-._+]?(alpha|beta|rc|preview|pre|dev)(?![a-z])", re.I)
 RETRY_WAITS = (5, 20, 60)  # seconds before each new attempt
 
 
@@ -142,6 +146,8 @@ def resolve(cfg: dict, ref: str | None = None) -> dict:
                           if not r.get("draft") and (cfg["prereleases"] or not r.get("prerelease"))]
             if not candidates:
                 raise SystemExit(f'No published release found for {cfg["repository"]}')
+            if not cfg["prereleases"]:
+                candidates = [r for r in candidates if not UNFINISHED.search(r["tag_name"])] or candidates
             candidates.sort(key=lambda r: (version_key(r["tag_name"]), r.get("published_at") or ""), reverse=True)
             if cfg.get("major") is not None:
                 allowed = [r for r in candidates if major(r["tag_name"]) <= cfg["major"]]
@@ -151,14 +157,17 @@ def resolve(cfg: dict, ref: str | None = None) -> dict:
                     held = candidates[0]["tag_name"]
                 candidates = allowed
             ref = candidates[0]["tag_name"]
+    tagged = None
     if re.fullmatch(r"[0-9a-f]{40}", ref):
         commit = ref
     else:
-        commit = ls_remote(cfg["url"], f"refs/tags/{ref}") or ls_remote(cfg["url"], f"refs/heads/{ref}")
+        if ref != cfg.get("branch"):
+            tagged = ls_remote(cfg["url"], f"refs/tags/{ref}")
+        commit = tagged or ls_remote(cfg["url"], f"refs/heads/{ref}")
     if not commit:
         raise SystemExit(f'{ref} not found in {cfg["url"]}')
-    is_tag = ref != cfg.get("branch") and not re.fullmatch(r"[0-9a-f]{40}", ref)
-    version = re.sub(r"^v(?=\d)", "", ref) if is_tag else commit[:10]
+    # Only a tag names a version. A branch moves, and one called "latest" must not name an image.
+    version = re.sub(r"^v(?=\d)", "", ref) if tagged else commit[:10]
     return {"repository": cfg["repository"], "url": cfg["url"], "ref": ref, "commit": commit, "version": version,
             "held": held}
 
@@ -208,9 +217,20 @@ def image_digest(ref: str) -> str:
     return match.group(1)
 
 
-def source_hash() -> str:
+def changes_build(path: str, version: str = "") -> bool:
+    """Whether a change to this file can change a build of this upstream version.
+
+    patches/v<major>/ only counts for its own major version, or when the
+    version doesn't tell (a commit or a branch)."""
+    series = SERIES.match(path)
+    if series and "." in version and int(series[1]) != major(version):
+        return False
+    return not IGNORED.search(path)
+
+
+def source_hash(version: str = "") -> str:
     rows = [r for r in run(["git", "ls-tree", "-r", "HEAD"]).splitlines()
-            if not IGNORED.search(r.split("\t", 1)[1])]
+            if changes_build(r.split("\t", 1)[1], version)]
     return hashlib.sha256("\n".join(rows).encode()).hexdigest()
 
 
@@ -242,8 +262,10 @@ def decision(current: dict, previous: dict, event: str, refresh_days: int, now: 
              ref: str = "") -> list[str]:
     """Why this run should build; an empty list means it shouldn't.
 
-    Scheduled, push and plain manual runs all build only when an input changed.
-    A manual run that names an upstream ref always builds that ref."""
+    A scheduled or push run builds only when an input changed. So does a run by
+    hand, unless --ref names what to build. The repositories that merge upstream
+    into main always name the release they merged, so there a run by hand always
+    builds."""
     reasons = []
     if event == "workflow_dispatch" and ref:
         reasons.append(f"manual run for {ref}")
@@ -304,7 +326,8 @@ def main() -> int:
     upstream = resolve(cfg, args.ref or None)
     refs = sorted({ref for path in cfg["dockerfiles"] for ref in base_images(dockerfile_text(path, upstream))})
     bases = {ref: image_digest(ref) for ref in refs}
-    current = {"upstream": upstream["commit"], "bases": digest_of(bases), "source": source_hash()}
+    current = {"upstream": upstream["commit"], "bases": digest_of(bases),
+               "source": source_hash(upstream["version"])}
     previous = published_labels(args.image) if args.image else {}
     reasons = decision(current, previous, os.environ.get("GITHUB_EVENT_NAME", ""), cfg["refresh_days"],
                        dt.datetime.now(dt.timezone.utc), args.ref)

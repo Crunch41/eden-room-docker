@@ -35,6 +35,8 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    # A step that runs into its own limit fails, and a failed run opens an issue. A run that
+    # reaches the limit below just stops, like one stopped by hand, and tells nobody.
     timeout-minutes: 60
     permissions:
       contents: read
@@ -122,6 +124,7 @@ jobs:
       # Only the static room is built (YUZU_STATIC_ROOM): the emulator's own
       # dependencies (Qt, SDL, FFmpeg, Vulkan, ...) are never configured.
       - name: Install the build tools
+        timeout-minutes: 15
         if: steps.upstream.outputs.build == 'true'
         env:
           CMAKE_VERSION: ${{ steps.toolchain.outputs.cmake }}
@@ -158,6 +161,7 @@ jobs:
             eden-room-
 
       - name: Build the room
+        timeout-minutes: 40
         if: steps.upstream.outputs.build == 'true'
         env:
           CCACHE_MAXSIZE: 500M
@@ -168,6 +172,7 @@ jobs:
           ccache --show-stats
 
       - name: Run the patch tests
+        timeout-minutes: 20
         if: steps.upstream.outputs.build == 'true'
         run: python3 tests/test_room_protocol.py --binary "$RUNNER_TEMP/image/eden-room"
 
@@ -196,6 +201,7 @@ jobs:
             ${{ steps.upstream.outputs.labels }}
 
       - name: Build the image
+        timeout-minutes: 20
         if: steps.upstream.outputs.build == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -208,6 +214,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
       - name: Start the image and check the room
+        timeout-minutes: 15
         if: steps.upstream.outputs.build == 'true'
         run: |
           set -euo pipefail
@@ -227,6 +234,7 @@ jobs:
           python3 tests/test_room_protocol.py --image "$IMAGE:${{ steps.upstream.outputs.version }}-${GITHUB_SHA::7}"
 
       - name: Publish
+        timeout-minutes: 20
         id: publish
         # Only main publishes; a manual run from another branch just builds and tests.
         if: steps.upstream.outputs.build == 'true' && github.ref == 'refs/heads/main'

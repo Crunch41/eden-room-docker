@@ -263,7 +263,7 @@ scripts/patches.sh export       # write the commits back to patches/
 git diff patches/               # review, then commit and push
 ```
 
-Each commit becomes one patch file; its subject becomes the file name. A new or renamed patch needs a matching entry in `patch-watch.json` (CI checks that every patch has one). If a patch stops applying, `prepare` stops at it with the conflicts marked: fix them, run `git -C work/upstream am --continue`, then `export`.
+Each commit becomes one patch file; its subject becomes the file name. A new or renamed patch needs a matching entry in `patch-watch.json` (CI checks that every patch has one). If a patch stops applying, `prepare` stops at it with the conflicts marked: fix them, run `git -C work/upstream am --continue`, then `export`. `prepare` won't throw away work you haven't exported, and `export` won't write over patches that changed after `prepare`.
 
 Conventions in the patches:
 

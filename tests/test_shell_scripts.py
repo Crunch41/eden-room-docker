@@ -183,5 +183,117 @@ class Fetch(Case):
         self.assertEqual(missing.stderr.count("trying again"), 3)
 
 
+@unittest.skipUnless((ROOT / "scripts" / "patches.sh").exists(), "this repository has no patches.sh")
+class PatchWork(Case):
+    """prepare and export on a small upstream: a file with ten lines and two patches."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["GIT_CONFIG_GLOBAL"] = os.devnull
+        self.upstream, self.work = self.dir / "o" / "r.git", self.dir / "work" / "upstream"
+        self.upstream.mkdir(parents=True)
+        (self.dir / "scripts").mkdir()
+        (self.dir / "patches").mkdir()
+        shutil.copy(ROOT / "scripts" / "patches.sh", self.dir / "scripts")
+        # prepare asks upstream.py which commit to take.
+        (self.dir / "scripts" / "upstream.py").write_text(
+            "import json, subprocess, sys\n"
+            "commit = subprocess.check_output(['git', '-C', 'o/r.git', 'rev-parse', 'HEAD'], text=True).strip()\n"
+            "print(json.dumps({'repository': 'o/r', 'ref': sys.argv[-1], 'commit': commit}))\n", encoding="utf-8")
+        (self.dir / "upstream.json").write_text(json.dumps(
+            {"forge": "file:///" + self.dir.as_posix().lstrip("/"), "repository": "o/r"}), encoding="utf-8")
+        self.git(self.upstream, "init", "-q", "-b", "main")
+        self.commit(self.upstream, "lines.txt", "".join(f"line {n}\n" for n in range(10)), "Start")
+        self.prepare()
+        self.commit(self.work, "lines.txt", (self.work / "lines.txt").read_text() + "one\n", "Add one")
+        self.commit(self.work, "two.txt", "two\n", "Add two")
+        self.export()
+
+    def git(self, where, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                               "-c", "core.autocrlf=false", *args], cwd=where, check=True, capture_output=True,
+                              text=True, env=self.env).stdout.strip()
+
+    def commit(self, where, name, text, message):
+        (where / name).write_text(text, encoding="utf-8", newline="\n")
+        self.git(where, "add", "-A")
+        self.git(where, "commit", "-q", "-m", message)
+
+    def prepare(self, **options):
+        return self.bash("scripts/patches.sh", "prepare", **options)
+
+    def export(self, **options):
+        return self.bash("scripts/patches.sh", "export", **options)
+
+    def patches(self):
+        return {file.name: file.read_bytes() for file in (self.dir / "patches").iterdir()}
+
+    def test_export_writes_one_file_per_commit(self):
+        self.assertEqual(sorted(self.patches()), ["001-add-one.patch", "002-add-two.patch"])
+
+    def test_prepare_starts_over_once_everything_is_exported(self):
+        self.prepare()
+        self.assertEqual(self.git(self.work, "log", "--format=%s", "refs/patches/base..HEAD"), "Add two\nAdd one")
+
+    def test_prepare_takes_the_version_the_build_picks(self):
+        (self.dir / "scripts" / "ci.py").write_text("print('v1.2.3')\n", encoding="utf-8")
+        self.assertIn("Upstream: o/r v1.2.3", self.prepare().stdout)
+        self.assertIn("Upstream: o/r v1.0.0", self.bash("scripts/patches.sh", "prepare", "v1.0.0").stdout)
+
+    def test_prepare_keeps_a_commit_that_was_not_exported(self):
+        self.commit(self.work, "three.txt", "three\n", "Add three")
+        refused = self.prepare(check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("weren't exported", refused.stderr)
+        self.assertTrue((self.work / "three.txt").exists())
+        self.export()
+        self.prepare()
+        self.assertTrue((self.work / "three.txt").exists())
+
+    def test_prepare_and_export_stop_at_a_change_without_a_commit(self):
+        (self.work / "two.txt").write_text("changed\n", encoding="utf-8")
+        before = self.patches()
+        for command in (self.prepare, self.export):
+            refused = command(check=False)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("aren't committed", refused.stderr)
+        self.assertEqual((self.work / "two.txt").read_text(encoding="utf-8"), "changed\n")
+        self.assertEqual(self.patches(), before)
+
+    def test_a_half_applied_patch_is_not_exported(self):
+        self.commit(self.upstream, "lines.txt", "".join(f"line {n}\n" for n in range(9)) + "other\n", "Change the end")
+        before = self.patches()
+        self.assertEqual(self.prepare(check=False).returncode, 1)
+        for command in (self.prepare, self.export):
+            refused = command(check=False)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("half applied", refused.stderr)
+        self.assertEqual(self.patches(), before)
+        # Resolved, it can be exported.
+        (self.work / "lines.txt").write_text("resolved\n", encoding="utf-8", newline="\n")
+        self.git(self.work, "add", "-A")
+        self.git(self.work, "am", "--continue")
+        self.export()
+        self.assertIn(b"+resolved", self.patches()["001-add-one.patch"])
+        self.assertEqual(len(self.patches()), 2)
+
+    def test_export_does_not_bring_older_patches_back(self):
+        newer = self.dir / "patches" / "001-add-one.patch"
+        newer.write_bytes(newer.read_bytes().replace(b"+one", b"+one and a half"))
+        before = self.patches()
+        refused = self.export(check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("changed since work/upstream was prepared", refused.stderr)
+        self.assertEqual(self.patches(), before)
+
+    def test_export_without_commits_keeps_the_patches(self):
+        before = self.patches()
+        self.git(self.work, "reset", "-q", "--hard", "refs/patches/base")
+        refused = self.export(check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("no commits on top of upstream", refused.stderr)
+        self.assertEqual(self.patches(), before)
+
+
 if __name__ == "__main__":
     unittest.main()

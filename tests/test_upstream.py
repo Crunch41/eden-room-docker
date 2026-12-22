@@ -65,6 +65,18 @@ class Dockerfiles(unittest.TestCase):
             upstream.base_images("FROM node:${NODE}\n")
 
 
+def resolve_from(listed, ref=None, remote=lambda url, ref: "e" * 40, **cfg):
+    """upstream.resolve with these releases and git refs instead of the network."""
+    cfg = {"repository": "o/r", "url": "https://example.invalid/o/r.git", "track": "release",
+           "prereleases": False, "forge": "https://github.com", **cfg}
+    original = upstream.releases, upstream.ls_remote
+    upstream.releases, upstream.ls_remote = (lambda _: listed), remote
+    try:
+        return upstream.resolve(cfg, ref)
+    finally:
+        upstream.releases, upstream.ls_remote = original
+
+
 class Versions(unittest.TestCase):
     def test_versions_order_numerically(self):
         tags = ["v4.0.9.2244", "v4.0.20.3014", "v3.9.99", "1.18.5", "v2.0.1"]
@@ -78,35 +90,29 @@ class Versions(unittest.TestCase):
     def test_short_versions_equal_padded_ones(self):
         self.assertEqual(upstream.version_key("v2.2"), upstream.version_key("2.2.0"))
 
+    def test_a_beta_that_is_not_marked_as_one_waits_for_the_finished_version(self):
+        def newest(*tags, prereleases=False):
+            return resolve_from([{"tag_name": tag} for tag in tags], prereleases=prereleases)["ref"]
+        self.assertEqual(newest("v1.1.0-rc.2", "v1.1.0-beta3", "v1.0.0", "v1.0.0-rc.4"), "v1.0.0")
+        self.assertEqual(newest("v1.0.0-beta29", "v1.0.0-rc.1"), "v1.0.0-rc.1")  # nothing finished yet
+        self.assertEqual(newest("v1.1.0-rc.2", "v1.0.0", prereleases=True), "v1.1.0-rc.2")
+        for finished in ("v2.0.1", "4.0.20.3014", "v1.10.6-2", "v3.0.0-hotfix", "previews-1.2"):
+            self.assertFalse(upstream.UNFINISHED.search(finished), finished)
+
     def test_newest_version_wins_over_newest_published(self):
-        cfg = {"repository": "o/r", "url": "https://example.invalid/o/r.git", "track": "release",
-               "prereleases": False, "forge": "https://github.com"}
         listed = [
             {"tag_name": "1.18.5", "published_at": "2026-10-10T00:00:00Z"},
             {"tag_name": "v2.0.1", "published_at": "2026-09-01T00:00:00Z"},
             {"tag_name": "v2.1.0-beta.1", "published_at": "2026-10-12T00:00:00Z", "prerelease": True},
         ]
-        original = upstream.releases, upstream.ls_remote
-        upstream.releases, upstream.ls_remote = (lambda _: listed), (lambda url, ref: "e" * 40)
-        try:
-            self.assertEqual(upstream.resolve(cfg)["ref"], "v2.0.1")
-        finally:
-            upstream.releases, upstream.ls_remote = original
+        self.assertEqual(resolve_from(listed)["ref"], "v2.0.1")
 
 
 class Hold(unittest.TestCase):
     """"major" in upstream.json keeps a newer major version from being built."""
 
     def resolve(self, tags, **cfg):
-        listed = [{"tag_name": tag, "published_at": "2026-10-10T00:00:00Z"} for tag in tags]
-        cfg = {"repository": "o/r", "url": "https://example.invalid/o/r.git", "track": "release",
-               "prereleases": False, "forge": "https://github.com", **cfg}
-        original = upstream.releases, upstream.ls_remote
-        upstream.releases, upstream.ls_remote = (lambda _: listed), (lambda url, ref: "e" * 40)
-        try:
-            return upstream.resolve(cfg)
-        finally:
-            upstream.releases, upstream.ls_remote = original
+        return resolve_from([{"tag_name": tag, "published_at": "2026-10-10T00:00:00Z"} for tag in tags], **cfg)
 
     def test_a_newer_major_is_held_and_named(self):
         got = self.resolve(["v5.0.1.4000", "v5.0.0.3999", "v4.0.21.3100", "v4.0.20.3014"], major=4)
@@ -168,13 +174,20 @@ class Source(unittest.TestCase):
     def test_files_that_never_change_the_image(self):
         for path in ("README.md", "docs/a.png", "LICENSE", "LICENSE.txt", "patch-watch.json", "integrations/x/y.php",
                      "scripts/issue.sh", "scripts/patch-watch.py", "scripts/retry.sh", "scripts/shared.sha256",
-                     "tests/test_upstream.py", "tests/test_shell_scripts.py"):
-            self.assertTrue(upstream.IGNORED.search(path), path)
+                     "tests/test_upstream.py", "tests/image-checks.sh", "fork/tests/test_twitch.py"):
+            self.assertFalse(upstream.changes_build(path), path)
 
     def test_files_that_may(self):
         for path in ("Dockerfile", "patches/001-x.patch", "scripts/upstream.py", "scripts/patches.sh", "upstream.json",
-                     ".github/workflows/build.yml", "tests/test_start_script.sh", "src/LICENSE.txt"):
-            self.assertFalse(upstream.IGNORED.search(path), path)
+                     ".github/workflows/build.yml", "src/LICENSE.txt", "src/tests/x.py", "fork/changes.py"):
+            self.assertTrue(upstream.changes_build(path), path)
+
+    def test_patches_for_another_major_version_do_not_count(self):
+        for path, version, counts in (("patches/v5/001-x.patch", "4.0.20.3014", False),
+                                      ("patches/v5/001-x.patch", "5.0.1.4000", True),
+                                      ("patches/v5/001-x.patch", "4a5b6c7d8e", True),  # a commit: can't tell
+                                      ("patches/001-x.patch", "4.0.20.3014", True)):
+            self.assertEqual(upstream.changes_build(path, version), counts, (path, version))
 
 
 class Releases(unittest.TestCase):
@@ -200,6 +213,12 @@ class Resolve(unittest.TestCase):
         cfg = {"repository": "o/r", "url": "https://example.invalid/o/r.git", "track": "release"}
         result = upstream.resolve(cfg, "f" * 40)
         self.assertEqual((result["commit"], result["version"], result["held"]), ("f" * 40, "f" * 10, ""))
+
+    def test_only_a_tag_names_the_image(self):
+        found = {"refs/tags/v2.0.1": "a" * 40, "refs/heads/latest": "b" * 40, "refs/heads/master": "c" * 40}
+        versions = {ref: resolve_from([], ref, remote=lambda url, name: found.get(name), branch="master")["version"]
+                    for ref in ("v2.0.1", "latest", "master")}
+        self.assertEqual(versions, {"v2.0.1": "2.0.1", "latest": "b" * 10, "master": "c" * 10})
 
 
 if __name__ == "__main__":

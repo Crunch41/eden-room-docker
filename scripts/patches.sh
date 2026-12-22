@@ -16,6 +16,11 @@
 # run export, review `git diff patches/` and commit. One commit = one patch; the
 # commit subject becomes the file name. export writes to patches/v<major>/ when
 # that directory exists, so a new major's series starts with mkdir.
+#
+# prepare never throws work away: it stops when work/upstream holds something
+# export hasn't written yet. export stops when patches/ changed after prepare,
+# because it would bring the older patches back, and it leaves patches/ alone
+# until the new files exist.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,6 +43,21 @@ series() {
     echo "$PATCHES/v$m"
   else
     echo "$PATCHES"
+  fi
+}
+
+# The patch files as they are now, as one hash.
+patches_hash() { { cd "$ROOT" && find patches -name '*.patch' -exec sha256sum {} + 2>/dev/null || true; } | LC_ALL=C sort | sha256sum; }
+
+# After prepare and export, work/upstream and patches/ hold the same thing.
+mark_saved() { git -C "$WORK" update-ref refs/patches/saved HEAD; patches_hash > "$WORK/.git/patches-saved"; }
+
+# Why work/upstream can't be thrown away or exported; nothing when it can.
+unfinished() {
+  if [[ -d "$WORK/.git/rebase-apply" || -d "$WORK/.git/rebase-merge" ]]; then
+    echo "a patch is half applied (git -C work/upstream am --continue, or --abort)"
+  elif [[ -n "$(git -C "$WORK" status --porcelain)" ]]; then
+    echo "it has changes that aren't committed (git -C work/upstream status)"
   fi
 }
 
@@ -108,33 +128,58 @@ apply() {
 }
 
 prepare() {
-  local ref="${1:-}" upstream commit
+  local ref="${1:-}" upstream commit why=""
+  if [[ -d "$WORK/.git" ]]; then
+    why="$(unfinished)"
+    if [[ -z "$why" && "$(git -C "$WORK" rev-parse HEAD)" != "$(git -C "$WORK" rev-parse -q --verify refs/patches/saved)" ]]; then
+      why="it has commits that weren't exported (git -C work/upstream log refs/patches/base..)"
+    fi
+    if [[ -n "$why" ]]; then
+      echo "prepare would throw away work/upstream, but $why." >&2
+      echo "Finish and export it, or delete work/upstream if you don't need it." >&2
+      return 1
+    fi
+  fi
+  # Veyra's build picks the newest release that ships the package it needs (ci.py).
+  [[ -n "$ref" || ! -f "$ROOT/scripts/ci.py" ]] || ref="$(cd "$ROOT" && py scripts/ci.py pick | tr -d '\r')"
   upstream="$(cd "$ROOT" && py scripts/upstream.py resolve ${ref:+--ref "$ref"})"
   commit="$(printf '%s' "$upstream" | py -c 'import json,sys; print(json.load(sys.stdin)["commit"])')"
   echo "Upstream: $(printf '%s' "$upstream" | py -c 'import json,sys; u=json.load(sys.stdin); print(u["repository"], u["ref"])')"
   fetch "$commit" "$WORK"
-  KEEP_CONFLICT=1 apply "$WORK" || { echo "Resolve the conflicts in work/upstream, then: git -C work/upstream am --continue" >&2; return 1; }
+  KEEP_CONFLICT=1 apply "$WORK" || { echo "Resolve the conflicts in work/upstream, then: git -C work/upstream am --continue" >&2; patches_hash > "$WORK/.git/patches-saved"; return 1; }
+  mark_saved
   echo "Ready: edit work/upstream, then run scripts/patches.sh export"
 }
 
 export_patches() {
   [[ -d "$WORK/.git" ]] || { echo "Run scripts/patches.sh prepare first." >&2; exit 1; }
-  local tmp n=0 file subject target
+  local tmp n=0 file subject target why
+  why="$(unfinished)"
+  [[ -z "$why" ]] || { echo "Nothing exported: $why." >&2; exit 1; }
+  if [[ "$(cat "$WORK/.git/patches-saved" 2>/dev/null)" != "$(patches_hash)" ]]; then
+    echo "Nothing exported: patches/ changed since work/upstream was prepared, so this would undo that change." >&2
+    echo "Move work/upstream aside, run scripts/patches.sh prepare, and bring your commits over." >&2
+    exit 1
+  fi
   target="$(series "$WORK")"
   tmp="$(mktemp -d)"
   git -C "$WORK" format-patch -q --full-index --zero-commit --no-signature --no-numbered \
     -o "$tmp" refs/patches/base..HEAD
-  rm -f "$target"/*.patch
-  mkdir -p "$target"
+  compgen -G "$tmp/*.patch" > /dev/null || { rm -rf "$tmp"; echo "Nothing exported: work/upstream has no commits on top of upstream." >&2; exit 1; }
+  mkdir "$tmp/new"
   for file in "$tmp"/*.patch; do
     n=$((n + 1))
     # File name: number plus the commit subject, cut at a word boundary.
     subject="$(sed -n 's/^Subject: \[PATCH\] //p' "$file" | head -1 | tr '[:upper:]' '[:lower:]' \
       | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')"
     if (( ${#subject} > 50 )); then subject="${subject:0:50}"; subject="${subject%-*}"; fi
-    mv "$file" "$target/$(printf '%03d' "$n")-$subject.patch"
+    mv "$file" "$tmp/new/$(printf '%03d' "$n")-$subject.patch"
   done
+  mkdir -p "$target"
+  rm -f "$target"/*.patch
+  mv "$tmp/new"/*.patch "$target/"
   rm -rf "$tmp"
+  mark_saved
   echo "Exported $n patches to ${target#"$ROOT"/}. Patch ids in patch-watch.json must match the file names:"
   ls "$target"
 }
@@ -144,5 +189,5 @@ case "${1:-}" in
   apply) apply "$2" ;;
   prepare) prepare "${2:-}" ;;
   export) export_patches ;;
-  *) sed -n '2,20p' "$0"; exit 2 ;;
+  *) sed -n '2,25p' "$0"; exit 2 ;;
 esac
