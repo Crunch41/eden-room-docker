@@ -103,7 +103,7 @@ Eden dropped lobby tokens in November 2026, so `TOKEN` is no longer needed; a `T
 | `PUID`, `PGID` | `99`, `100` | User and group the room runs as |
 | `BAN_LIST_FILE` | `<volume>/ban_list.txt` | Ban list |
 | `LOG_DIR`, `MAX_LOG_FILES` | `<volume>`, `10` | Session logs kept, including the current one |
-| `EDEN_ROOM_SESSIONS_FILE` | `<volume>/sessions.jsonl` | One JSON line per finished session |
+| `EDEN_ROOM_SESSIONS_FILE` | `<LOG_DIR>/sessions.jsonl` | One JSON line per finished session |
 | `NO_COLOR` | | Set to anything to log without colour |
 | `STATS_PORT` | `8080` | TCP port of the [stats page](#stats-page); `0` turns it off |
 | `STATS_ALLOW` | | Who may load the stats page: IPv4 addresses or networks (`192.168.1.5`, `10.0.0.0/8`), space or comma separated. Empty: anyone who can reach the port |
@@ -176,7 +176,7 @@ A line like `{"on":"2026-11-23T13:00:00Z"}` notes that the room is on. There is 
 
 ### A message when the room is missing from the lobby
 
-A room can drop off the public list while its container keeps running. [`integrations/unraid/lobby-alert.sh`](https://github.com/Crunch41/eden-room-docker/blob/main/integrations/unraid/lobby-alert.sh) looks for it in the list and sends one Unraid notification when it is gone and one when it is back. In Unraid's User Scripts plugin, add a script with that content and the custom schedule `*/15 * * * *`. Set `CONTAINER` when the container isn't called `eden-room-server`. It reads the room's name and lobby address from the container.
+A room can drop off the public list while its container keeps running. [`integrations/unraid/lobby-alert.sh`](https://github.com/Crunch41/eden-room-docker/blob/main/integrations/unraid/lobby-alert.sh) looks for it in the list and sends one Unraid notification when it is gone and one when it is back. In Unraid's User Scripts plugin, add a script with that content and the custom schedule `*/15 * * * *`. Set `CONTAINER` when the container isn't called `eden-room-server`. It reads the room's name and lobby address from the container, so set `ROOM_NAME` there, also when it's the default name.
 
 ### Stats page
 
@@ -205,7 +205,7 @@ It is served by BusyBox's `httpd`, a separate process at the lowest CPU and disk
 - `Not in the lobby (…), trying again every 15 seconds` means the lobby hasn't taken the room yet. The room keeps trying, and logs `Room has been registered` when it works.
 - A single `404` followed by `Room has been registered` is normal: the lobby forgot the room (for example after a restart) and the room registered again.
 - A `404` or `422` every 15 seconds that never recovers is the November 2026 lobby bug. Pull the current image.
-- `Connection timed out`, `returned null` or `The lobby did not answer in time` means the room can't reach the lobby. Check outbound HTTPS from the host.
+- `Connection timed out`, `Failed to connect to host`, `DNS lookup failure` or `The lobby did not answer in time` means the room can't reach the lobby. Check outbound HTTPS from the host.
 
 **Players can't connect.** The port must be published and forwarded as **UDP**, and `PORT` must match the published port. A host behind carrier-grade NAT can't take incoming connections at all.
 
@@ -222,13 +222,13 @@ It is served by BusyBox's `httpd`, a separate process at the lowest CPU and disk
 
 ## How updates work
 
-[`build.yml`](https://github.com/Crunch41/eden-room-docker/blob/main/.github/workflows/build.yml) runs every Monday (Sydney time, though GitHub can start it hours late), on every push to `main`, and on demand (**Actions → Build Eden Room → Run workflow**, optionally with an upstream branch, tag or commit).
+[`build.yml`](https://github.com/Crunch41/eden-room-docker/blob/main/.github/workflows/build.yml) runs every Monday (Sydney time, though GitHub can start it hours late), on every push to `main` that changes more than documentation, and on demand (**Actions → Build Eden Room → Run workflow**, optionally with an upstream branch, tag or commit).
 
 1. **Decide.** [`scripts/upstream.py`](https://github.com/Crunch41/eden-room-docker/blob/main/scripts/upstream.py) finds the tip of Eden's `master` and compares it, the base image and this repository with the labels on the published `latest` image. If nothing changed, the run stops, unless the image is six and a half days old or more: it installs Ubuntu packages, so it is rebuilt weekly for their updates. A manual run with an upstream ref always builds that ref.
 2. **Patch.** The patches are applied with a 3-way merge, so small upstream changes around them are absorbed. [`scripts/patch-watch.py`](https://github.com/Crunch41/eden-room-docker/blob/main/scripts/patch-watch.py) lists the upstream commits since each patch's last review that touched files it depends on, also when there is nothing to build.
 3. **Build and test the room.** [`scripts/build-room.sh`](https://github.com/Crunch41/eden-room-docker/blob/main/scripts/build-room.sh) builds the static room (ccache and downloaded dependencies are cached between runs), and [`tests/test_room_protocol.py`](https://github.com/Crunch41/eden-room-docker/blob/main/tests/test_room_protocol.py) runs it against generated ENet clients and a stand-in lobby.
 4. **Build and test the image.** The image this run built must start as the `eden` user, stop with exit code 0, and pass the protocol tests again (the image reaches the stand-in lobby through `host.docker.internal`).
-5. **Publish.** Only from `main`: the image goes to Docker Hub with its tags, and this README becomes the Docker Hub description. The image's labels record the exact upstream commit, which is how the next run knows what was built. Nothing is committed back to this repository.
+5. **Publish.** Only from `main`: the image goes to Docker Hub with its tags, and this README, cut off after 25,000 characters, becomes the Docker Hub description. The image's labels record the exact upstream commit, which is how the next run knows what was built. Nothing is committed back to this repository.
 
 A manual run with an upstream ref publishes its pinning tag but never moves `latest`. A manual run on another branch builds and tests but publishes nothing.
 
@@ -251,7 +251,7 @@ The other tests cover the scripts: `tests/test_entrypoint.py` (exit status, sign
 
 ## Changing a patch
 
-You need Git, Bash and Python 3. Building needs Linux with CMake, Ninja, `patch`, Clang 21+ (with `clang-scan-deps`) or GCC 16+ (upstream uses C++20 modules) and Perl, which builds the OpenSSL that upstream pins; the tests need `libenet7`. On Ubuntu 24.04: `clang-21 clang-tools-21` from LLVM's apt repository (apt.llvm.org) and `ninja-build patch libenet7`, with `CC=/usr/lib/llvm-21/bin/clang CXX=/usr/lib/llvm-21/bin/clang++`; Clang 19 and 20 fail on upstream's modules.
+You need Git, Bash and Python 3. Building needs Linux with CMake 3.31+ (Ubuntu 24.04's is older: `pipx install "cmake==3.31.*"`), Ninja, `patch`, Clang 21+ (with `clang-scan-deps`) or GCC 16+ (upstream uses C++20 modules) and Perl, which builds the OpenSSL that upstream pins; the tests need `libenet7`. On Ubuntu 24.04: `clang-21 clang-tools-21` from LLVM's apt repository (apt.llvm.org) and `ninja-build patch libenet7`, with `CC=/usr/lib/llvm-21/bin/clang CXX=/usr/lib/llvm-21/bin/clang++`; Clang 19 and 20 fail on upstream's modules.
 
 ```sh
 scripts/patches.sh prepare      # clone Eden into work/upstream and apply the patches as commits
@@ -270,7 +270,7 @@ Conventions in the patches:
 - New code goes in a file in `src/room_patch/`. Eden's file includes it and calls it from as few lines as possible, marked `room_patch`, so upstream changes rarely conflict. The files are `.inc` so that Eden's build files stay as they are.
 - Every `EDEN_ROOM_*` setting is a `const` member in the settings block of `room.inc`, read once when the room is created (`EnvNumber`, `EnvString`).
 - Room activity is logged as a Network Info message whose first word is a tag (`JOIN`, `LEAVE`, `KICK`, `BAN`, `CHAT`, `GAME`, `STAT`, `DIAG`); `RoomLogLine` turns the tag into the label. A new kind of activity line needs its tag added to `ActivityTags` in `logging.inc`, and its colour in `log_sink` in `docker-entrypoint.sh`.
-- What the start script can do is not patched: `docker-entrypoint.sh` rewords Eden's room-open line, which tells you to press Q+Enter. The image's defaults live there and in the `Dockerfile`, and it validates every setting before starting the room.
+- What the start script can do is not patched: `docker-entrypoint.sh` rewords Eden's room-open line, which tells you to press Q+Enter. The image's defaults live there and in the `Dockerfile`, and it checks every number and fixed choice before starting the room.
 
 ## Repository layout
 
@@ -295,4 +295,4 @@ Conventions in the patches:
 
 ## Why `master` and a static build
 
-Eden's last release is months older than `master`, and both speak the same room protocol (`network_version` 1), so the image follows `master` and any Eden client with that network version can join. The room is built with upstream's `YUZU_STATIC_ROOM` option: it configures nothing of the emulator, so the build is fast and immune to the emulator's own dependencies (Qt, SDL, FFmpeg, Vulkan), and the result needs no shared libraries. The image is plain Ubuntu with `gosu`, `tini`, CA certificates and time zones.
+Eden's last release is months older than `master`, and both speak the same room protocol (`network_version` 1), so the image follows `master` and any Eden client with that network version can join. The room is built with upstream's `YUZU_STATIC_ROOM` option: it configures nothing of the emulator, so the build is fast and immune to the emulator's own dependencies (Qt, SDL, FFmpeg, Vulkan), and the result needs no shared libraries. The image is plain Ubuntu with BusyBox, `gosu`, `tini`, CA certificates and time zones.
